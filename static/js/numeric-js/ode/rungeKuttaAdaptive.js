@@ -1,6 +1,6 @@
 import { Vector } from '../linalg/Vector.js';
-import { Matrix } from '../linalg/Matrix.js';
 import { clip } from '../math.js';
+import { emptyIntervalResult, SolutionRecorder, resolveAdaptiveControl, validateAdaptiveOptions } from './adaptiveCommon.js';
 import { OdeDenseOutput, StepPolynomial } from './denseOutput.js';
 import { EventDetector, validateEvents } from './events.js';
 import { estimateInitialStep } from './stepControl.js';
@@ -21,6 +21,8 @@ function makeAdaptiveScratch(dim) {
 }
 /**
  * Advances the state by one attempted step of the chosen adaptive method.
+ *
+ * @internal
  *
  * This computes the higher-order solution only; it does not accept or reject
  * the step. Callers that need adaptive control should use
@@ -50,60 +52,60 @@ export function rungeKuttaAdaptiveStep(method, f, t, y, h, out, scratch, k1Ready
     switch (method) {
         case 'rk23': {
             // Bogacki-Shampine 3(2)
-            yTemp.set(y.data).addScaled(k1, h * 0.5);
+            yTemp.set(y.data).addScaledSelf(k1, h * 0.5);
             f(t + 0.5 * h, yTemp, k2);
-            yTemp.set(y.data).addScaled(k2, h * 0.75);
+            yTemp.set(y.data).addScaledSelf(k2, h * 0.75);
             f(t + 0.75 * h, yTemp, k3);
             out
                 .set(y.data)
-                .addScaled(k1, h * (2 / 9))
-                .addScaled(k2, h * (1 / 3))
-                .addScaled(k3, h * (4 / 9));
+                .addScaledSelf(k1, h * (2 / 9))
+                .addScaledSelf(k2, h * (1 / 3))
+                .addScaledSelf(k3, h * (4 / 9));
             f(t + h, out, k4); // FSAL stage
             break;
         }
         case 'rk45': {
             // Dormand-Prince 5(4)
-            yTemp.set(y.data).addScaled(k1, h * (1 / 5));
+            yTemp.set(y.data).addScaledSelf(k1, h * (1 / 5));
             f(t + (1 / 5) * h, yTemp, k2);
             yTemp
                 .set(y.data)
-                .addScaled(k1, h * (3 / 40))
-                .addScaled(k2, h * (9 / 40));
+                .addScaledSelf(k1, h * (3 / 40))
+                .addScaledSelf(k2, h * (9 / 40));
             f(t + (3 / 10) * h, yTemp, k3);
             yTemp
                 .set(y.data)
-                .addScaled(k1, h * (44 / 45))
-                .addScaled(k2, h * (-56 / 15))
-                .addScaled(k3, h * (32 / 9));
+                .addScaledSelf(k1, h * (44 / 45))
+                .addScaledSelf(k2, h * (-56 / 15))
+                .addScaledSelf(k3, h * (32 / 9));
             f(t + (4 / 5) * h, yTemp, k4);
             yTemp
                 .set(y.data)
-                .addScaled(k1, h * (19372 / 6561))
-                .addScaled(k2, h * (-25360 / 2187))
-                .addScaled(k3, h * (64448 / 6561))
-                .addScaled(k4, h * (-212 / 729));
+                .addScaledSelf(k1, h * (19372 / 6561))
+                .addScaledSelf(k2, h * (-25360 / 2187))
+                .addScaledSelf(k3, h * (64448 / 6561))
+                .addScaledSelf(k4, h * (-212 / 729));
             f(t + (8 / 9) * h, yTemp, k5);
             yTemp
                 .set(y.data)
-                .addScaled(k1, h * (9017 / 3168))
-                .addScaled(k2, h * (-355 / 33))
-                .addScaled(k3, h * (46732 / 5247))
-                .addScaled(k4, h * (49 / 176))
-                .addScaled(k5, h * (-5103 / 18656));
+                .addScaledSelf(k1, h * (9017 / 3168))
+                .addScaledSelf(k2, h * (-355 / 33))
+                .addScaledSelf(k3, h * (46732 / 5247))
+                .addScaledSelf(k4, h * (49 / 176))
+                .addScaledSelf(k5, h * (-5103 / 18656));
             f(t + h, yTemp, k6); // c6 = 1
             out
                 .set(y.data)
-                .addScaled(k1, h * (35 / 384))
-                .addScaled(k3, h * (500 / 1113))
-                .addScaled(k4, h * (125 / 192))
-                .addScaled(k5, h * (-2187 / 6784))
-                .addScaled(k6, h * (11 / 84));
+                .addScaledSelf(k1, h * (35 / 384))
+                .addScaledSelf(k3, h * (500 / 1113))
+                .addScaledSelf(k4, h * (125 / 192))
+                .addScaledSelf(k5, h * (-2187 / 6784))
+                .addScaledSelf(k6, h * (11 / 84));
             f(t + h, out, k7); // FSAL stage
             break;
         }
         default:
-            throw new RangeError(`rungeKuttaAdaptiveStep: unknown method "${method}"`);
+            throw new RangeError(`rungeKuttaAdaptiveStep: unknown method "${method}".`);
     }
     return out;
 }
@@ -127,6 +129,8 @@ const DENSE_RK45 = [
 /**
  * Computes the coefficients of the continuous extension of an attempted step, without
  * evaluating `f`.
+ *
+ * @internal
  *
  * The extension is a polynomial in the relative position `x = (t - t_n) / h` in the step,
  * built from the stages left in `scratch` by {@link rungeKuttaAdaptiveStep}: a cubic for
@@ -201,7 +205,7 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
             break;
         }
         default:
-            throw new RangeError(`adaptiveErrorNorm: unknown method "${method}"`);
+            throw new RangeError(`adaptiveErrorNorm: unknown method "${method}".`);
     }
     return Math.sqrt(sumSq / dim);
 }
@@ -235,6 +239,9 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
  * step points. If the integration stops early, because of a terminal event or
  * a failure, it covers the part that was solved.
  *
+ * Step-size underflow and exceeding `maxSteps` do not throw: they return an unsuccessful result
+ * (`success === false`) with the reason in `message`.
+ *
  * Results are validated against the corresponding `scipy.integrate.solve_ivp`
  * `RK23` and `RK45` methods. With the same `atol` and `rtol`, the number of
  * function calls is essentially identical to SciPy's across the benchmark
@@ -245,11 +252,12 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
  * or `'rk45'` for Dormand-Prince 5(4).
  * @param f Derivative function `dy/dt = f(t, y)`. Must write its result into
  * the supplied `dydt` buffer rather than allocating.
- * @param t0 Starting time.
- * @param tEnd Final integration time. May be less than `t0` to integrate
+ * @param t0 Starting time. Must be finite.
+ * @param tEnd Final integration time. Must be finite. May be less than `t0` to integrate
  * backward; the solver selects the required direction automatically.
- * @param y0 Initial state at `t0`. It must have at least one component and is
- * copied internally, so it is never mutated.
+ * @param y0 Initial state at `t0`: a `Vector`, a plain `number[]` or a `Float64Array`. It
+ * must have at least one component, all of them finite, and is copied internally, so it is
+ * never mutated.
  * @param options Optional tuning parameters; see {@link RungeKuttaAdaptiveOptions}.
  * @returns An {@link OdeResult}: `t`, the accepted time points, and `y`, an
  * `n x y0.size` matrix whose row `i` is the state at `t.get(i)`. Row 0 is
@@ -259,21 +267,19 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
  * terminal event, and `message` provides additional status information.
  * `events` is present when the `events` option was given,
  * and so is `denseOutput` when the `denseOutput` option was.
- * @throws {RangeError} If the state has no components, tolerances are invalid,
- * a step-size or controller limit is invalid, an event option is invalid, or
- * `method` is not recognized when `t0 !== tEnd`.
- * @throws {TypeError} If an event function is not a function.
- * Step-size underflow and exceeding `maxSteps` return an unsuccessful result
- * with the reason in `message`.
+ * @throws {RangeError} If the state has no components or a non-finite component, `t0` or `tEnd`
+ * is not finite, tolerances are invalid, a step-size or controller limit is invalid, an event
+ * option is invalid, or `method` is not recognized (even if `t0 === tEnd`).
+ * @throws {TypeError} If `y0` is not a `VectorLike`, or if an event function is not a
+ * function.
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import { rungeKuttaAdaptive, type DerivativeFunction } from 'numerics-js/ode';
  *
  * // Exponential decay: dy/dt = -y, y(0) = 1 -> y(t) = e^-t
  * const f: DerivativeFunction = (t, y, out) => out.set(y.data).multSelf(-1);
- * const result = rungeKuttaAdaptive('rk45', f, 0, 1, new Vector([1]));
+ * const result = rungeKuttaAdaptive('rk45', f, 0, 1, [1]);
  * console.log(result);
  * ```
  *
@@ -297,12 +303,11 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import { rungeKuttaAdaptive, type DerivativeFunction } from 'numerics-js/ode';
  *
  * // Same integration, with explicit tolerances and an initial step size.
  * const f: DerivativeFunction = (t, y, out) => out.set(y.data).multSelf(-1);
- * const result = rungeKuttaAdaptive('rk45', f, 0, 1, new Vector([1]), {
+ * const result = rungeKuttaAdaptive('rk45', f, 0, 1, [1], {
  *     atol: 1e-8,
  *     rtol: 1e-8,
  *     h0: 0.01,
@@ -317,7 +322,6 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import {
  *     rungeKuttaAdaptive,
  *     type DerivativeFunction,
@@ -335,7 +339,7 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
  *     direction: 'falling',
  *     terminal: true,
  * };
- * const result = rungeKuttaAdaptive('rk45', f, 0, 5, new Vector([1, 0]), {
+ * const result = rungeKuttaAdaptive('rk45', f, 0, 5, [1, 0], {
  *     events: [ground],
  * });
  * const [hit] = result.events!;
@@ -350,16 +354,15 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
  * Output:
  * ```text
  * {
- *  message: 'Integration stopped by a terminal event.',
- *  hitTime: 0.45152364098573017,
- *  hitHeight: -1.1102230246251565e-16,
- *  expectedTime: 0.4515236409857309
+ *   message: 'Integration stopped by a terminal event.',
+ *   hitTime: 0.45152364098573033,
+ *   hitHeight: -3.3306690738754696e-16,
+ *   expectedTime: 0.4515236409857309
  * }
  * ```
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import {
  *     rungeKuttaAdaptive,
  *     type DerivativeFunction,
@@ -383,7 +386,7 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
  *     oscillator,
  *     0,
  *     2 * Math.PI,
- *     new Vector([1, 0]),
+ *     [1, 0],
  *     {
  *     atol: 1e-9,
  *     rtol: 1e-9,
@@ -401,21 +404,20 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
  * Output:
  * ```text
  * {
- *  eventTime: 1.5707963266771703,
- *  eventVelocity: -0.9999999993753101,
- *  expectedTime: 1.5707963267948966
+ *   eventTime: 1.5707963266771703,
+ *   eventVelocity: -0.9999999993753101,
+ *   expectedTime: 1.5707963267948966
  * }
  * ```
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import { rungeKuttaAdaptive, type DerivativeFunction } from 'numerics-js/ode';
  *
  * // Exponential decay: dy/dt = -y, y(0) = 1 -> y(t) = e^-t.
  * // The solver takes only 2 steps, yet the solution can be evaluated anywhere in [0, 1].
  * const f: DerivativeFunction = (t, y, out) => out.set(y.data).multSelf(-1);
- * const result = rungeKuttaAdaptive('rk45', f, 0, 1, new Vector([1]), {
+ * const result = rungeKuttaAdaptive('rk45', f, 0, 1, [1], {
  *     denseOutput: true,
  * });
  * const sol = result.denseOutput!;
@@ -432,81 +434,45 @@ function adaptiveErrorNorm(method, y, out, h, scratch, atol, rtol) {
  * ```
  */
 export function rungeKuttaAdaptive(method, f, t0, tEnd, y0, options = {}) {
-    const { atol = 1e-6, rtol = 1e-3, h0, hMax = Infinity, hMin = 1e-12, maxSteps = 1e5, safety = 0.9, minScale = 0.2, maxScale = 10, events, denseOutput = false } = options;
-    const dim = y0.size;
-    if (dim <= 0)
-        throw new RangeError(`rungeKuttaAdaptive: y0 must have at least one component, got dimension ${dim}.`);
-    if (!Number.isFinite(atol) || !Number.isFinite(rtol) || atol < 0 || rtol < 0) {
-        throw new RangeError(`rungeKuttaAdaptive: atol (${atol}) and rtol (${rtol}) must be finite and non-negative.`);
-    }
-    if (atol === 0 && rtol === 0)
-        throw new RangeError('rungeKuttaAdaptive: atol and rtol cannot both be 0; no step could ever satisfy the tolerance.');
-    if (h0 !== undefined && h0 === 0)
-        throw new RangeError('rungeKuttaAdaptive: h0 must be nonzero.');
-    if (!(hMin > 0))
-        throw new RangeError(`rungeKuttaAdaptive: hMin (${hMin}) must be positive.`);
-    if (!(hMax > 0))
-        throw new RangeError(`rungeKuttaAdaptive: hMax (${hMax}) must be positive.`);
-    if (hMin > hMax)
-        throw new RangeError(`rungeKuttaAdaptive: hMin (${hMin}) must not exceed hMax (${hMax}).`);
-    if (!Number.isInteger(maxSteps) || maxSteps <= 0) {
-        throw new RangeError(`rungeKuttaAdaptive: maxSteps (${maxSteps}) must be a positive integer.`);
-    }
-    if (!(safety > 0 && safety <= 1))
-        throw new RangeError(`rungeKuttaAdaptive: safety (${safety}) must be in (0, 1].`);
-    if (!(minScale > 0) || minScale > maxScale) {
-        throw new RangeError(`rungeKuttaAdaptive: minScale (${minScale}) must be positive and not exceed maxScale (${maxScale}).`);
-    }
+    const control = resolveAdaptiveControl(options);
+    const { atol, rtol, h0, hMax, hMin, maxSteps, safety, minScale, maxScale } = control;
+    const { events, denseOutput = false } = options;
+    // Owned copy: it becomes the working state, so the caller's data is never mutated.
+    const y0v = Vector.asVector(y0, true);
+    const dim = y0v.size;
+    validateAdaptiveOptions('rungeKuttaAdaptive', t0, tEnd, y0v, control);
     if (events !== undefined)
         validateEvents(events, 'rungeKuttaAdaptive');
-    if (tEnd === t0) {
-        const tVec = new Vector(1);
-        tVec.data[0] = t0;
-        const yMat = new Matrix(1, dim);
-        yMat.setRow(0, y0.data);
-        const trivial = {
-            method: method,
-            success: true,
-            message: 'Integration successful.',
-            evaluations: 0,
-            evaluationsJacobian: 0,
-            decompositions: 0,
-            t: tVec,
-            y: yMat
-        };
-        if (events !== undefined)
-            trivial.events = [];
-        if (denseOutput)
-            trivial.denseOutput = new OdeDenseOutput(t0, y0);
-        return trivial;
-    }
-    const dir = Math.sign(tEnd - t0);
-    const scratch = makeAdaptiveScratch(dim);
+    // Method-dependent constants. This also validates `method`, even if the interval is empty.
     let methodOrder;
     let errExp;
-    let fsalSource;
+    let fsalStage;
     let stagesPerAttempt;
     let denseDegree;
     switch (method) {
         case 'rk23':
             methodOrder = 3;
             errExp = -1 / 3;
-            fsalSource = scratch.k4;
+            fsalStage = 'k4';
             stagesPerAttempt = 4;
             denseDegree = DENSE_RK23[0].length;
             break;
         case 'rk45':
             methodOrder = 5;
             errExp = -1 / 5;
-            fsalSource = scratch.k7;
+            fsalStage = 'k7';
             stagesPerAttempt = 7;
             denseDegree = DENSE_RK45[0].length;
             break;
         default:
-            throw new RangeError(`rungeKuttaAdaptive: unknown method "${method}"`);
+            throw new RangeError(`rungeKuttaAdaptive: unknown method "${method}".`);
     }
+    if (tEnd === t0)
+        return emptyIntervalResult(method, t0, y0v, events, denseOutput);
+    const dir = Math.sign(tEnd - t0);
+    const scratch = makeAdaptiveScratch(dim);
     let t = t0;
-    let y = y0.copy();
+    let y = y0v;
     let next = new Vector(dim);
     let evaluations = h0 === undefined ? 2 : 0;
     let k1Ready = false;
@@ -525,25 +491,16 @@ export function rungeKuttaAdaptive(method, f, t0, tEnd, y0, options = {}) {
     // the FSAL copy, which would destroy the step's stages.
     const stepPolynomial = new StepPolynomial(dim, denseDegree, (c) => rungeKuttaAdaptiveDenseCoefficients(method, y, h, scratch, c));
     const dense = denseOutput ? new OdeDenseOutput(t0, y) : null;
-    const tBuf = [t0];
-    const yBuf = [y.data.slice()];
+    const recorder = new SolutionRecorder(t0, y);
     const makeResult = (success, message) => {
-        const tVec = new Vector(tBuf.length);
-        tVec.set(tBuf);
-        const yMat = new Matrix(tBuf.length, dim);
-        for (let i = 0; i < tBuf.length; i++) {
-            yMat.setRow(i, yBuf[i]);
-        }
-        const result = {
+        const result = recorder.result({
             method,
             success,
             message,
             evaluations,
             evaluationsJacobian: 0,
-            decompositions: 0,
-            t: tVec,
-            y: yMat
-        };
+            decompositions: 0
+        });
         if (detector !== null)
             result.events = detector.occurrences;
         if (dense !== null)
@@ -570,17 +527,15 @@ export function rungeKuttaAdaptive(method, f, t0, tEnd, y0, options = {}) {
                 const stop = detector.check(tNew, next, stepPolynomial.evaluate);
                 if (stop !== null) {
                     dense?.append(stop.t, stepPolynomial);
-                    tBuf.push(stop.t);
-                    yBuf.push(stop.y.data.slice());
+                    recorder.push(stop.t, stop.y);
                     return makeResult(true, 'Integration stopped by a terminal event.');
                 }
             }
             dense?.append(tNew, stepPolynomial);
             t = tNew;
             [y, next] = [next, y];
-            tBuf.push(t);
-            yBuf.push(y.data.slice());
-            scratch.k1.set(fsalSource.data);
+            recorder.push(t, y);
+            scratch.k1.set(scratch[fsalStage].data);
             const growth = err === 0 ? maxScale : clip(safety * Math.pow(err, errExp), minScale, maxScale);
             h = dir * Math.min(Math.abs(h) * growth, hMax);
         }
@@ -602,4 +557,3 @@ export function rungeKuttaAdaptive(method, f, t0, tEnd, y0, options = {}) {
     }
     return makeResult(true, 'Integration successful.');
 }
-//# sourceMappingURL=rungeKuttaAdaptive.js.map

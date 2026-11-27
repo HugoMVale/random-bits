@@ -2,6 +2,7 @@ import { Vector } from '../linalg/Vector.js';
 import { Matrix } from '../linalg/Matrix.js';
 import { clip } from '../math.js';
 import { jacobianForward } from '../numdiff.js';
+import { emptyIntervalResult, SolutionRecorder, resolveAdaptiveControl, validateAdaptiveOptions } from './adaptiveCommon.js';
 import { OdeDenseOutput, StepPolynomial } from './denseOutput.js';
 import { EventDetector, validateEvents } from './events.js';
 import { estimateInitialStep } from './stepControl.js';
@@ -9,17 +10,17 @@ import { estimateInitialStep } from './stepControl.js';
 // TR-BDF2 (Bank et al., 1985), in the three-stage DIRK form and with the implementation
 // choices recommended by Hosea & Shampine (1996), "Analysis and implementation of TR-BDF2".
 //
-// With scaled derivatives z = h f, one step from (x_n, y_n) to x_n + h has the stages
-//   1. z_n = h f(x_n, y_n)                                  (explicit, c = 0)
-//   2. z_g = h f(x_n + GAMMA h, y_n + D z_n + D z_g)         (implicit, c = GAMMA)
-//   3. z_1 = h f(x_n + h, y_n + W z_n + W z_g + D z_1)       (implicit, c = 1)
+// With scaled derivatives z = h f, one step from (t_n, y_n) to t_n + h has the stages
+//   1. z_n = h f(t_n, y_n)                                 (explicit, c = 0)
+//   2. z_g = h f(t_n + GAMMA h, y_n + D z_n + D z_g)        (implicit, c = GAMMA)
+//   3. z_1 = h f(t_n + h, y_n + W z_n + W z_g + D z_1)      (implicit, c = 1)
 // and y_{n+1} = y_n + W z_n + W z_g + D z_1. Both implicit stages share the Newton iteration
 // matrix I - h D J, so one LU factorization serves the whole step.
 // -----------------------------------------------------------------
 const GAMMA = 2 - Math.SQRT2;
 const D = GAMMA / 2;
 const W = Math.SQRT2 / 4;
-// Stage-3 initial guess: derivative at x_n + h of the cubic Hermite interpolant of
+// Stage-3 initial guess: derivative at t_n + h of the cubic Hermite interpolant of
 // (y_n, z_n, y_g, z_g), extrapolated beyond its first sub-interval.
 const GUESS_ZN = 1.5 + Math.SQRT2;
 const GUESS_ZG = 2.5 + 2 * Math.SQRT2;
@@ -50,6 +51,8 @@ const NEWTON_FAILURE_SHRINK = 0.5;
  * factors stay valid.
  */
 const MIN_STEP_CHANGE = 1.2;
+/** Exponent of the step-size controller: the local error is `O(h^3)`, so `h_new = h err^(-1/3)`. */
+const ERROR_EXPONENT = -1 / 3;
 /**
  * Degree of the continuous extension of a TR-BDF2 step; see
  * {@link trBdf2AdaptiveDenseCoefficients}.
@@ -58,6 +61,8 @@ const DENSE_DEGREE = 3;
 /**
  * Computes the coefficients of the continuous extension of an accepted
  * TR-BDF2 step, without evaluating `f`.
+ *
+ * @internal
  *
  * The extension is the cubic
  * `p(x) = y_n + z_n x + c_2 x^2 + c_3 x^3`, with `x = (t - t_n) / h`, that
@@ -121,7 +126,6 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  * last recorded point. Only sign changes between accepted steps are seen, so
  * use `hMax` if two crossings can occur within a step. An event function that
  * is exactly zero at `t0` is not reported.
- * An event function that is exactly zero at `t0` is not reported.
  *
  * With the `denseOutput` option, the solution can also be evaluated at any time
  * within the integration interval, not only at the accepted steps; see
@@ -135,13 +139,24 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  * because of a terminal event or a failure, it covers the part that was
  * solved.
  *
+ * Step-size underflow and exceeding `maxSteps` do not throw: they return an unsuccessful result
+ * (`success === false`) with the reason in `message`.
+ *
+ * **References**
+ * - Bank, R. E., Coughran, W. M., Fichtner, W., Grosse, E. W., Rose, D. J., & Smith, R. K.
+ *   (1985). "Transient simulation of silicon devices and circuits." IEEE Transactions on
+ *   Computer-Aided Design of Integrated Circuits and Systems, 4(4), 436–451.
+ * - Hosea, M. E., & Shampine, L. F. (1996). "Analysis and implementation of TR-BDF2."
+ *   Applied Numerical Mathematics, 20(1–2), 21–37.
+ *
  * @param f Derivative function `dy/dt = f(t, y)`. Must write its result into
  * the supplied `dydt` buffer rather than allocating.
- * @param t0 Starting time.
- * @param tEnd Final integration time. May be less than `t0` to integrate
+ * @param t0 Starting time. Must be finite.
+ * @param tEnd Final integration time. Must be finite. May be less than `t0` to integrate
  * backward; the solver selects the required direction automatically.
- * @param y0 Initial state at `t0`. It must have at least one component and is
- * copied internally, so it is never mutated.
+ * @param y0 Initial state at `t0`: a `Vector`, a plain `number[]` or a `Float64Array`. It
+ * must have at least one component, all of them finite, and is copied internally, so it is
+ * never mutated.
  * @param options Optional tuning parameters; see {@link TrBdf2AdaptiveOptions}.
  * @returns An {@link OdeResult}: `t`, the accepted time points, and `y`, an
  * `n x y0.size` matrix whose row `i` is the state at `t.get(i)`. Row 0 is
@@ -153,15 +168,14 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  * `tEnd` or was stopped by a terminal event, and `message` provides additional
  * status information. `events` is present when the `events` option was given,
  * and so is `denseOutput` when the `denseOutput` option was.
- * @throws {RangeError} If the state has no components, tolerances are invalid, a
- * step-size or controller limit is invalid, or an event option is invalid.
- * @throws {TypeError} If an event function is not a function.
- * Step-size underflow and exceeding `maxSteps` return an unsuccessful result
- * with the reason in `message`.
+ * @throws {RangeError} If the state has no components or a non-finite component, `t0` or `tEnd`
+ * is not finite, tolerances are invalid, a step-size or controller limit is invalid, or an event
+ * option is invalid.
+ * @throws {TypeError} If `y0` is not a `VectorLike`, or if an event function is not a
+ * function.
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import { trBdf2Adaptive, type DerivativeFunction } from 'numerics-js/ode';
  *
  * // Stiff relaxation towards cos(t): dy/dt = -1000 (y - cos(t)), y(0) = 0
@@ -169,7 +183,7 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  *     out.data[0] = -1000 * (y.data[0] - Math.cos(t));
  *     return out;
  * };
- * const result = trBdf2Adaptive(f, 0, 1, new Vector([0]));
+ * const result = trBdf2Adaptive(f, 0, 1, [0]);
  * console.log({
  *     success: result.success,
  *     steps: result.t.size - 1,
@@ -180,17 +194,11 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  *
  * Output:
  * ```text
- * {
- *  success: true,
- *  steps: 21,
- *  evaluations: 84,
- *  yEnd: 0.5411713864049918
- * }
+ * { success: true, steps: 21, evaluations: 84, yEnd: 0.5411713864049918 }
  * ```
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import {
  *     trBdf2Adaptive,
  *     type DerivativeFunction,
@@ -203,7 +211,7 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  *     return out;
  * };
  * const jac: JacobianFunction = (_t, _y, J) => J.set(0, 0, -1000);
- * const result = trBdf2Adaptive(f, 0, 1, new Vector([0]), {
+ * const result = trBdf2Adaptive(f, 0, 1, [0], {
  *     atol: 1e-8,
  *     rtol: 1e-6,
  *     jac,
@@ -220,17 +228,16 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  * Output:
  * ```text
  * {
- *  success: true,
- *  evaluations: 652,
- *  evaluationsJacobian: 1,
- *  decompositions: 37,
- *  yEnd: 0.5411437997526206
+ *   success: true,
+ *   evaluations: 652,
+ *   evaluationsJacobian: 1,
+ *   decompositions: 37,
+ *   yEnd: 0.5411437997526156
  * }
  * ```
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import {
  *     trBdf2Adaptive,
  *     type DerivativeFunction,
@@ -248,7 +255,7 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  *     direction: 'falling',
  *     terminal: true,
  * };
- * const result = trBdf2Adaptive(f, 0, 3, new Vector([0]), {
+ * const result = trBdf2Adaptive(f, 0, 3, [0], {
  *     atol: 1e-8,
  *     rtol: 1e-8,
  *     events: [zero],
@@ -266,17 +273,16 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  * Output:
  * ```text
  * {
- *  message: 'Integration stopped by a terminal event.',
- *  hitTime: 1.5717963234203387,
- *  hitDirection: 'falling',
- *  steps: 577,
- *  evaluations: 2355
+ *   message: 'Integration stopped by a terminal event.',
+ *   hitTime: 1.571796323420337,
+ *   hitDirection: 'falling',
+ *   steps: 577,
+ *   evaluations: 2355
  * }
  * ```
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import {
  *     trBdf2Adaptive,
  *     type DerivativeFunction,
@@ -295,7 +301,7 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  *     direction: 'falling',
  *     terminal: true,
  * };
- * const result = trBdf2Adaptive(f, 0, 2 * Math.PI, new Vector([1, 0]), {
+ * const result = trBdf2Adaptive(f, 0, 2 * Math.PI, [1, 0], {
  *     atol: 1e-9,
  *     rtol: 1e-9,
  *     events: [zeroCrossing],
@@ -319,7 +325,6 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import { trBdf2Adaptive, type DerivativeFunction } from 'numerics-js/ode';
  *
  * // Stiff relaxation towards cos(t): dy/dt = -1000 (y - cos(t)), y(0) = 0.
@@ -336,7 +341,7 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  *         lambda * Math.sin(t) -
  *         lambda ** 2 * Math.exp(-lambda * t)
  *     ) / (lambda ** 2 + 1);
- * const result = trBdf2Adaptive(f, 0, 1, new Vector([0]), {
+ * const result = trBdf2Adaptive(f, 0, 1, [0], {
  *     atol: 1e-8,
  *     rtol: 1e-8,
  *     denseOutput: true,
@@ -356,57 +361,20 @@ export function trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, out) {
  * ```
  */
 export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
-    const { atol = 1e-6, rtol = 1e-3, h0, hMax = Infinity, hMin = 1e-12, maxSteps = 1e5, safety = 0.9, minScale = 0.2, maxScale = 10, jac, events, denseOutput = false } = options;
-    const dim = y0.size;
-    if (dim <= 0)
-        throw new RangeError(`trBdf2Adaptive: y0 must have at least one component, got dimension ${dim}.`);
-    if (!Number.isFinite(atol) || !Number.isFinite(rtol) || atol < 0 || rtol < 0) {
-        throw new RangeError(`trBdf2Adaptive: atol (${atol}) and rtol (${rtol}) must be finite and non-negative.`);
-    }
-    if (atol === 0 && rtol === 0)
-        throw new RangeError('trBdf2Adaptive: atol and rtol cannot both be 0; no step could ever satisfy the tolerance.');
-    if (h0 !== undefined && h0 === 0)
-        throw new RangeError('trBdf2Adaptive: h0 must be nonzero.');
-    if (!(hMin > 0))
-        throw new RangeError(`trBdf2Adaptive: hMin (${hMin}) must be positive.`);
-    if (!(hMax > 0))
-        throw new RangeError(`trBdf2Adaptive: hMax (${hMax}) must be positive.`);
-    if (hMin > hMax)
-        throw new RangeError(`trBdf2Adaptive: hMin (${hMin}) must not exceed hMax (${hMax}).`);
-    if (!Number.isInteger(maxSteps) || maxSteps <= 0) {
-        throw new RangeError(`trBdf2Adaptive: maxSteps (${maxSteps}) must be a positive integer.`);
-    }
-    if (!(safety > 0 && safety <= 1))
-        throw new RangeError(`trBdf2Adaptive: safety (${safety}) must be in (0, 1].`);
-    if (!(minScale > 0) || minScale > maxScale) {
-        throw new RangeError(`trBdf2Adaptive: minScale (${minScale}) must be positive and not exceed maxScale (${maxScale}).`);
-    }
+    const control = resolveAdaptiveControl(options);
+    const { atol, rtol, h0, hMax, hMin, maxSteps, safety, minScale, maxScale } = control;
+    const { jac, events, denseOutput = false } = options;
+    // Owned copy: it becomes the working state, so the caller's data is never mutated.
+    const y0v = Vector.asVector(y0, true);
+    const dim = y0v.size;
+    validateAdaptiveOptions('trBdf2Adaptive', t0, tEnd, y0v, control);
     if (events !== undefined)
         validateEvents(events, 'trBdf2Adaptive');
+    if (tEnd === t0)
+        return emptyIntervalResult('trbdf2', t0, y0v, events, denseOutput);
     let evaluations = 0;
     let evaluationsJacobian = 0;
     let decompositions = 0;
-    if (tEnd === t0) {
-        const tVec = new Vector(1);
-        tVec.data[0] = t0;
-        const yMat = new Matrix(1, dim);
-        yMat.setRow(0, y0.data);
-        const trivial = {
-            method: 'trbdf2',
-            success: true,
-            message: 'Integration successful.',
-            evaluations,
-            evaluationsJacobian,
-            decompositions,
-            t: tVec,
-            y: yMat
-        };
-        if (events !== undefined)
-            trivial.events = [];
-        if (denseOutput)
-            trivial.denseOutput = new OdeDenseOutput(t0, y0);
-        return trivial;
-    }
     const dir = Math.sign(tEnd - t0);
     // Every derivative evaluation, including those inside finite-difference Jacobians, is counted.
     const fc = (t, y, out) => {
@@ -414,14 +382,14 @@ export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
         return f(t, y, out);
     };
     // Working storage, allocated once.
-    let y = y0.copy();
+    let y = y0v;
     let yNew = new Vector(dim);
     const dY = new Vector(dim); // z_n / h: the first-stage derivative carried over from the previous step
     const zN = new Vector(dim); // z_n = h * dY
     const zG = new Vector(dim); // converged stage-2 scaled derivative
     const z1 = new Vector(dim); // converged stage-3 scaled derivative
     const zIter = new Vector(dim); // Newton iterate
-    const yG = new Vector(dim); // intermediate state at x_n + GAMMA h
+    const yG = new Vector(dim); // intermediate state at t_n + GAMMA h
     const base = new Vector(dim); // stage state not depending on the unknown z
     const yStage = new Vector(dim); // stage state passed to f
     const fStage = new Vector(dim);
@@ -469,20 +437,33 @@ export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
         jacCurrent = true;
         luValid = false;
     };
-    // Factors I - D*h*J into `lu`, in place. Returns false if the matrix is exactly singular.
+    // Factors I - D*h*J into `lu`, in place. Returns false if the matrix is exactly singular or
+    // is not a finite number (`lu` propagates NaN instead of failing, and rejects infinite entries).
     const factorize = (hStep) => {
         const n = dim;
         const md = lu.U.data;
         const jd = J.data;
         const c = D * hStep;
+        let hasNaN = false;
         for (let i = 0; i < n; i++) {
-            for (let j = 0; j < n; j++)
-                md[i * n + j] = (i === j ? 1 : 0) - c * jd[i * n + j];
+            for (let j = 0; j < n; j++) {
+                const v = (i === j ? 1 : 0) - c * jd[i * n + j];
+                md[i * n + j] = v;
+                if (v !== v)
+                    hasNaN = true;
+            }
+        }
+        if (hasNaN) {
+            luValid = false;
+            return false;
         }
         try {
             lu.U.lu(lu);
         }
         catch {
+            // Deliberately any error: a singular iteration matrix (`Error`) and one with an infinite
+            // entry (`RangeError`) both mean that this step size is unusable, so the step is retried
+            // with a smaller one.
             luValid = false;
             return false;
         }
@@ -509,7 +490,7 @@ export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
             const fd = fStage.data;
             for (let i = 0; i < dim; i++)
                 rd[i] = hStep * fd[i] - zd[i];
-            Matrix.luSolve(lu, resid, delta);
+            Matrix.solveLU(lu, resid, delta);
             const dd = delta.data;
             let sumSq = 0;
             for (let i = 0; i < dim; i++) {
@@ -539,25 +520,16 @@ export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
     // which would discard the step's start state.
     const stepPolynomial = new StepPolynomial(dim, DENSE_DEGREE, (c) => trBdf2AdaptiveDenseCoefficients(y, yNew, yG, zN, c));
     const dense = denseOutput ? new OdeDenseOutput(t0, y) : null;
-    const tBuf = [t0];
-    const yBuf = [y.data.slice()];
+    const recorder = new SolutionRecorder(t0, y);
     const makeResult = (success, message) => {
-        const tVec = new Vector(tBuf.length);
-        tVec.set(tBuf);
-        const yMat = new Matrix(tBuf.length, dim);
-        for (let i = 0; i < tBuf.length; i++) {
-            yMat.setRow(i, yBuf[i]);
-        }
-        const result = {
+        const result = recorder.result({
             method: 'trbdf2',
             success,
             message,
             evaluations,
             evaluationsJacobian,
-            decompositions,
-            t: tVec,
-            y: yMat
-        };
+            decompositions
+        });
         if (detector !== null)
             result.events = detector.occurrences;
         if (dense !== null)
@@ -583,8 +555,6 @@ export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
         if (J === null)
             refreshJacobian();
         let ok = luValid && h === luH ? true : factorize(h);
-        let iterations1;
-        let iterations2;
         if (ok) {
             const yd = y.data;
             const znd = zN.data;
@@ -598,24 +568,22 @@ export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
                 sd[i] = atol + rtol * Math.abs(yd[i]);
                 znd[i] = h * dyd[i]; // smoothed first stage, rescaled to the current step size
             }
-            // Stage 2 (x_n + GAMMA h): initial guess z_n.
+            // Stage 2 (t_n + GAMMA h): initial guess z_n.
             const tG = t + GAMMA * h;
             for (let i = 0; i < dim; i++) {
                 bd[i] = yd[i] + D * znd[i];
                 zid[i] = znd[i];
             }
-            iterations1 = newton(tG, h);
-            ok = iterations1 > 0;
+            ok = newton(tG, h) > 0;
             if (ok) {
                 zG.set(zid);
-                // Stage 3 (x_n + h): initial guess from the extrapolated Hermite cubic.
+                // Stage 3 (t_n + h): initial guess from the extrapolated Hermite cubic.
                 for (let i = 0; i < dim; i++) {
                     ygd[i] = yd[i] + D * znd[i] + D * zgd[i];
                     bd[i] = yd[i] + W * znd[i] + W * zgd[i];
                     zid[i] = GUESS_ZN * znd[i] + GUESS_ZG * zgd[i] - GUESS_DY * (ygd[i] - yd[i]);
                 }
-                iterations2 = newton(t + h, h);
-                ok = iterations2 > 0;
+                ok = newton(t + h, h) > 0;
                 if (ok) {
                     z1.set(zid);
                     const nd = yNew.data;
@@ -648,7 +616,7 @@ export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
             for (let i = 0; i < dim; i++)
                 ed[i] = E_N * znd[i] + E_G * zgd[i] + E_1 * z1d[i];
         }
-        const filtered = Matrix.luSolve(lu, resid, delta);
+        const filtered = Matrix.solveLU(lu, resid, delta);
         let sumSq = 0;
         {
             const yd = y.data;
@@ -670,23 +638,21 @@ export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
                 const stop = detector.check(tNew, yNew, stepPolynomial.evaluate);
                 if (stop !== null) {
                     dense?.append(stop.t, stepPolynomial);
-                    tBuf.push(stop.t);
-                    yBuf.push(stop.y.data.slice());
+                    recorder.push(stop.t, stop.y);
                     return makeResult(true, 'Integration stopped by a terminal event.');
                 }
             }
             dense?.append(tNew, stepPolynomial);
             t = tNew;
             [y, yNew] = [yNew, y];
-            tBuf.push(t);
-            yBuf.push(y.data.slice());
+            recorder.push(t, y);
             // Smoothed first stage for the next step: the last stage, rescaled by the new step size.
             const z1d = z1.data;
             const dyd = dY.data;
             for (let i = 0; i < dim; i++)
                 dyd[i] = z1d[i] / h;
             jacCurrent = false;
-            let factor = err === 0 ? maxScale : clip(safety * Math.pow(err, -1 / 3), minScale, maxScale);
+            let factor = err === 0 ? maxScale : clip(safety * Math.pow(err, ERROR_EXPONENT), minScale, maxScale);
             if (lastRejected)
                 factor = Math.min(factor, 1);
             if (factor < MIN_STEP_CHANGE)
@@ -695,7 +661,7 @@ export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
             lastRejected = false;
         }
         else {
-            const shrink = clip(safety * Math.pow(err, -1 / 3), minScale, maxScale);
+            const shrink = clip(safety * Math.pow(err, ERROR_EXPONENT), minScale, maxScale);
             const hNext = h * shrink;
             if (!(Math.abs(hNext) >= hMin)) {
                 return makeResult(false, underflowMessage(hNext, 'atol/rtol may be too tight for the problem.'));
@@ -706,4 +672,3 @@ export function trBdf2Adaptive(f, t0, tEnd, y0, options = {}) {
     }
     return makeResult(true, 'Integration successful.');
 }
-//# sourceMappingURL=trBdf2Adaptive.js.map

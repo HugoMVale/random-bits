@@ -1,10 +1,11 @@
 import { Vector } from '../linalg/Vector.js';
 import { Matrix } from '../linalg/Matrix.js';
+import { DEFAULT_MAX_STEPS, validateMaxSteps, validateProblem } from './validation.js';
 /**
  * Allocates a scratch workspace of vectors reused across every stage of
- * an integration, ensuring `odeIntegrate` only allocates once per output state.
+ * an integration, so that `rungeKuttaFixed` allocates only once per output state.
  */
-function makeScratch(dim) {
+function makeFixedScratch(dim) {
     return {
         k1: new Vector(dim),
         k2: new Vector(dim),
@@ -23,7 +24,7 @@ function stagesPerStep(method) {
         case 'rk4':
             return 4;
         default:
-            throw new RangeError(`rungeKuttaFixed: unknown method "${method}"`);
+            throw new RangeError(`rungeKuttaFixed: unknown method "${method}".`);
     }
 }
 /**
@@ -49,62 +50,45 @@ function stagesPerStep(method) {
  * step. Defaults to a freshly allocated workspace sized to `y.size` when omitted;
  * pass one explicitly when calling this in a loop.
  * @returns `out`, for chaining.
- * @throws {RangeError} If `method` is not one of the recognized `RungeKuttaMethod` values.
- *
- * @example
- * ```ts
- * import { Vector } from 'numerics-js/linalg';
- * import { rungeKuttaStep, type DerivativeFunction } from 'numerics-js/ode';
- *
- * // Exponential decay: dy/dt = -y
- * const f: DerivativeFunction = (t, y, out) => out.set(y.data).multSelf(-1);
- * const out = new Vector(1);
- * rungeKuttaStep('rk4', f, 0, new Vector([1]), 0.25, out);
- * console.log(out);
- * ```
- *
- * Output:
- * ```text
- * Vector [ 0.7788085937500001 ]
- * ```
+ * @throws {RangeError} If `method` is not one of the recognized `RungeKuttaFixedMethod` values.
  */
-export function rungeKuttaStep(method, f, t, y, h, out, scratch = makeScratch(y.size)) {
+export function rungeKuttaStep(method, f, t, y, h, out, scratch = makeFixedScratch(y.size)) {
     const { k1, k2, k3, k4, yTemp } = scratch;
     const half = h / 2;
     switch (method) {
         case 'euler':
             f(t, y, k1);
-            out.set(y.data).addScaled(k1, h);
+            out.set(y.data).addScaledSelf(k1, h);
             break;
         case 'midpoint':
             f(t, y, k1);
-            yTemp.set(y.data).addScaled(k1, half);
+            yTemp.set(y.data).addScaledSelf(k1, half);
             f(t + half, yTemp, k2);
-            out.set(y.data).addScaled(k2, h);
+            out.set(y.data).addScaledSelf(k2, h);
             break;
         case 'trapezoid':
             f(t, y, k1);
-            yTemp.set(y.data).addScaled(k1, h);
+            yTemp.set(y.data).addScaledSelf(k1, h);
             f(t + h, yTemp, k2);
-            out.set(y.data).addScaled(k1, half).addScaled(k2, half);
+            out.set(y.data).addScaledSelf(k1, half).addScaledSelf(k2, half);
             break;
         case 'rk4':
             f(t, y, k1);
-            yTemp.set(y.data).addScaled(k1, half);
+            yTemp.set(y.data).addScaledSelf(k1, half);
             f(t + half, yTemp, k2);
-            yTemp.set(y.data).addScaled(k2, half);
+            yTemp.set(y.data).addScaledSelf(k2, half);
             f(t + half, yTemp, k3);
-            yTemp.set(y.data).addScaled(k3, h);
+            yTemp.set(y.data).addScaledSelf(k3, h);
             f(t + h, yTemp, k4);
             out
                 .set(y.data)
-                .addScaled(k1, h / 6)
-                .addScaled(k2, h / 3)
-                .addScaled(k3, h / 3)
-                .addScaled(k4, h / 6);
+                .addScaledSelf(k1, h / 6)
+                .addScaledSelf(k2, h / 3)
+                .addScaledSelf(k3, h / 3)
+                .addScaledSelf(k4, h / 6);
             break;
         default:
-            throw new RangeError(`rungeKuttaStep: unknown method "${method}"`);
+            throw new RangeError(`rungeKuttaStep: unknown method "${method}".`);
     }
     return out;
 }
@@ -119,31 +103,34 @@ export function rungeKuttaStep(method, f, t, y, h, out, scratch = makeScratch(y.
  * or `'trapezoid'` (order 2), or `'rk4'` (order 4, the classic 4-stage method).
  * @param f Derivative function `dy/dt = f(t, y)`. Must write its result into the
  * `dydt` buffer it's given (the third argument) rather than allocating.
- * @param t0 The starting time.
- * @param tEnd The time to integrate to. May be less than `t0` to integrate
+ * @param t0 The starting time. Must be finite.
+ * @param tEnd The time to integrate to. Must be finite. May be less than `t0` to integrate
  * backwards, as long as the sign of `h` matches the direction of travel.
- * @param y0 The initial state at `t0`. Must have at least one component; copied
- * internally, so the caller's vector is left unchanged.
- * @param h The fixed step size. Must be nonzero, and (when `t0 !== tEnd`) its sign
+ * @param y0 The initial state at `t0`: a `Vector`, a plain `number[]` or a `Float64Array`.
+ * Must have at least one component, all of them finite; copied internally, so the caller's data
+ * is left unchanged.
+ * @param h The fixed step size. Must be finite and nonzero, and (when `t0 !== tEnd`) its sign
  * must match the direction from `t0` to `tEnd` (positive to integrate forward,
  * negative to integrate backward).
+ * @param options Optional parameters; see {@link RungeKuttaFixedOptions}.
  * @returns An {@link OdeResult}: `t`, the recorded time points (length `n`), and
  * `y`, an `n x y0.size` matrix whose row `i` is the state at `t.get(i)`. Row 0 is
  * always `y0` and the last row is always the state at `tEnd`. `method` echoes the
  * `method` argument, `evaluations` is the number of calls to `f`, and successful
  * integrations have `success` set to `true` with a descriptive `message`.
- * @throws {RangeError} If `h` is `0`, if the sign of `h` doesn't match the direction
- * from `t0` to `tEnd`, if `y0` has dimension `0`, or if `method` is not one of the
- * recognized `RungeKuttaMethod` values.
+ * @throws {TypeError} If `y0` is not a `VectorLike`.
+ * @throws {RangeError} If `y0` has no components or a non-finite component, if `t0`, `tEnd` or
+ * `h` is not finite, if `h` is `0`, if the sign of `h` doesn't match the direction from `t0` to
+ * `tEnd`, if `maxSteps` is not a positive integer, if the integration would need more than
+ * `maxSteps` steps, or if `method` is not one of the recognized `RungeKuttaFixedMethod` values.
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import { rungeKuttaFixed, type DerivativeFunction } from 'numerics-js/ode';
  *
  * // Exponential decay: dy/dt = -y, y(0) = 1 -> y(t) = e^-t
  * const f: DerivativeFunction = (t, y, out) => out.set(y.data).multSelf(-1);
- * const result = rungeKuttaFixed('rk4', f, 0, 1, new Vector([1]), 0.25);
+ * const result = rungeKuttaFixed('rk4', f, 0, 1, [1], 0.25);
  * console.log(result);
  * ```
  *
@@ -171,30 +158,39 @@ export function rungeKuttaStep(method, f, t, y, h, out, scratch = makeScratch(y.
  * }
  * ```
  */
-export function rungeKuttaFixed(method, f, t0, tEnd, y0, h) {
-    if (h === 0)
-        throw new RangeError('Step size h must be nonzero.');
+export function rungeKuttaFixed(method, f, t0, tEnd, y0, h, options = {}) {
+    const { maxSteps = DEFAULT_MAX_STEPS } = options;
+    // Owned copy: it becomes the working state, so the caller's data is never mutated.
+    const y0v = Vector.asVector(y0, true);
+    const dim = y0v.size;
+    validateProblem('rungeKuttaFixed', t0, tEnd, y0v);
+    if (!Number.isFinite(h) || h === 0) {
+        throw new RangeError(`rungeKuttaFixed: step size h (${h}) must be finite and nonzero.`);
+    }
     const totalSpan = tEnd - t0;
     if (totalSpan !== 0 && Math.sign(h) !== Math.sign(totalSpan)) {
-        throw new RangeError(`Sign of h (${h}) must match the direction from t0 (${t0}) to tEnd (${tEnd}).`);
+        throw new RangeError(`rungeKuttaFixed: sign of h (${h}) must match the direction from t0 (${t0}) to tEnd (${tEnd}).`);
     }
-    const dim = y0.size;
-    if (dim <= 0) {
-        throw new RangeError(`rungeKuttaFixed: y0 must have at least one component, got dimension ${dim}.`);
-    }
-    const scratch = makeScratch(dim);
+    validateMaxSteps('rungeKuttaFixed', maxSteps);
+    const evaluationsPerStep = stagesPerStep(method);
+    // The number of steps is checked before anything is allocated.
+    const tooManySteps = (nSteps) => new RangeError(`rungeKuttaFixed: the integration needs ${nSteps} steps, which exceeds maxSteps (${maxSteps}); increase maxSteps or the step size h.`);
     const EPS = 1e-9;
     const nFull = Math.floor(Math.abs(totalSpan / h) + EPS);
+    if (nFull > maxSteps)
+        throw tooManySteps(nFull);
     const remainder = totalSpan - nFull * h;
-    const hasPartialStep = Math.abs(remainder) > EPS * Math.abs(h || 1);
+    const hasPartialStep = Math.abs(remainder) > EPS * Math.abs(h);
     const nRecorded = nFull + (hasPartialStep ? 1 : 0);
+    if (nRecorded > maxSteps)
+        throw tooManySteps(nRecorded);
+    const scratch = makeFixedScratch(dim);
     const nTimes = nRecorded + 1;
-    const evaluationsPerStep = stagesPerStep(method);
     const tVec = new Vector(nTimes);
     const yMat = new Matrix(nTimes, dim);
     let evaluations = 0;
     let t = t0;
-    let y = y0.copy();
+    let y = y0v;
     let next = new Vector(dim);
     tVec.data[0] = t0;
     yMat.setRow(0, y.data);
@@ -215,14 +211,13 @@ export function rungeKuttaFixed(method, f, t0, tEnd, y0, h) {
         yMat.setRow(nRecorded, next.data);
     }
     return {
-        method: method,
+        method,
         success: true,
         message: 'Integration successful.',
-        evaluations: evaluations,
+        evaluations,
         evaluationsJacobian: 0,
         decompositions: 0,
         t: tVec,
         y: yMat
     };
 }
-//# sourceMappingURL=rungeKuttaFixed.js.map

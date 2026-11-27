@@ -15,6 +15,7 @@
  */
 
 import { createVelocityVerlet } from './numeric-js/ode/verlet.js';
+import { Vector } from './numeric-js/linalg.js';
 import { renderMath } from './katex-render.js';
 
 const canvas = document.getElementById('chain-spring-mass');
@@ -152,7 +153,7 @@ if (canvas) {
     let N = parseInt(nInput.value, 10);
     let SIM_TIME_PER_FRAME = parseFloat(speedInput.value);
     let dx, dt, integrator, curveScale, vScale, ampScale;
-    let u, v, a, aNext, posArr;
+    let u, v, a, verletState, posArr;
     let playing = false;
     let rafId = null;
     let draggingMass = null;
@@ -195,15 +196,23 @@ if (canvas) {
         const c = Math.sqrt(K_L2_M);
         const dtCFL = dx / c;
         dt = 0.1 * dtCFL;
-        integrator = createVelocityVerlet(computeAcceleration);
+        integrator = createVelocityVerlet((uVec, vVec, aOut) => {
+            computeAcceleration(uVec.data, vVec.data, aOut.data);
+            return aOut;
+        });
         posArr = new Float64Array(N + 2);
     }
 
     function resetField(kind) {
-        u = new Float64Array(N);
-        v = new Float64Array(N);
-        a = new Float64Array(N);
-        aNext = new Float64Array(N);
+        verletState = {
+            u: new Vector(N),
+            v: new Vector(N),
+            a: new Vector(N),
+            aNext: new Vector(N),
+        };
+        ({ data: u } = verletState.u);
+        ({ data: v } = verletState.v);
+        ({ data: a } = verletState.a);
         simTime = 0;
 
         if (kind === 'sine') {
@@ -454,7 +463,7 @@ if (canvas) {
         let steps = 0;
 
         while (timeAccumulator >= dt && steps < MAX_SUBSTEPS) {
-            integrator({ u, v, a, aNext }, dt);
+            integrator(verletState, dt);
             simTime += dt;
             timeAccumulator -= dt;
             steps++;

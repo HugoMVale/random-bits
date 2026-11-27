@@ -92,7 +92,7 @@ export class StepPolynomial {
  * accuracy is that of the solver's interpolant, which is documented with each solver. It is
  * not controlled by the solver's error tolerances, but is generally close to the accuracy of
  * the step points.
-
+ *
  * The solved interval is `[tStart, tEnd]`, with `tEnd < tStart` when integrating backward. If
  * the integration stopped early, because a terminal event occurred or because the solver
  * failed, the dense output covers the part that was actually solved.
@@ -153,9 +153,9 @@ export class OdeDenseOutput {
             this.evalInto(t, out.data);
             return out;
         }
-        const tv = t instanceof Vector ? t : Vector.from(t);
+        const tv = Vector.asVector(t);
         if (tv.size === 0) {
-            throw new RangeError('OdeDenseOutput.eval: cannot evaluate at zero points; Matrix cannot represent a result with 0 rows');
+            throw new RangeError('OdeDenseOutput.eval: cannot evaluate at zero points; Matrix cannot represent a result with 0 rows.');
         }
         const result = new Matrix(tv.size, dim);
         for (let i = 0; i < tv.size; i++) {
@@ -191,4 +191,3 @@ export class OdeDenseOutput {
         evaluatePolynomial(this.pieces[lo], this.dim, (t - breaks[lo]) / this.steps[lo], out);
     }
 }
-//# sourceMappingURL=denseOutput.js.map

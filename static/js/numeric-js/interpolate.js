@@ -12,9 +12,12 @@
  * - Use {@link PchipInterpolator1D} or {@link PchipInterpolatorND} when smooth,
  *   shape-preserving interpolation is needed without overshooting monotonic
  *   data.
+ * - Use {@link CubicSplineInterpolator1D} or {@link CubicSplineInterpolatorND}
+ *   when the smoothest (twice continuously differentiable) interpolant is
+ *   needed and overshoot between data points is acceptable.
  *
  * @module interpolate
  */
-export { LinearInterpolator1D, LinearInterpolatorND, interp1D, interpND } from './interpolate/interp1.js';
+export { LinearInterpolator1D, LinearInterpolatorND, interp1D, interpND } from './interpolate/linear.js';
 export { PchipInterpolator1D, PchipInterpolatorND } from './interpolate/pchip.js';
-//# sourceMappingURL=interpolate.js.map
+export { CubicSplineInterpolator1D, CubicSplineInterpolatorND } from './interpolate/cubic.js';

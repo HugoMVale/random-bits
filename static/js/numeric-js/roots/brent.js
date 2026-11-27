@@ -1,4 +1,5 @@
 import { copysign } from '../math.js';
+import { validateDistinctFinite, validateMaxIter, validateTolerance } from './validation.js';
 const METHOD = 'brent';
 /**
  * Finds a root of a scalar function `f(x)` using Brent's method,
@@ -10,22 +11,20 @@ const METHOD = 'brent';
  * the secant method.
  *
  * Unlike the secant method, Brent's method requires `f(xa)` and `f(xb)` to
- * have opposite signs (i.e. the root must be bracketed by `[xa, xb]`).
+ * have opposite signs (i.e. the root must be bracketed by `[xa, xb]`), unless one of them is
+ * already within `tolf` of zero. If `f` returns `NaN` at an endpoint or at a trial point, the
+ * search stops and the result has `success: false`.
  *
  * @param f Function to find a root of.
  * @param xa One end of the bracketing interval.
  * @param xb Other end of the bracketing interval.
- * @param options Optional settings.
- * @param options.tolx Stop when the bracket half-width is below this (absolute `x` tolerance). Defaults to `1e-8`.
- * @param options.tolf Stop when `|f(x)|` is below this (absolute function-value tolerance). Defaults to `1e-8`.
- * @param options.maxIter Maximum number of iterations. Defaults to `50`.
- * @param options.fa Known value of `f(xa)`. If given, `f(xa)` is not evaluated, which saves a
- * function evaluation when the caller already has it. It must be consistent with `f`.
- * @param options.fb Known value of `f(xb)`; same meaning as `fa`.
+ * @param options Optional settings; see {@link BrentOptions}.
  * @returns Result containing success status, a message, the approximate root, function value, and
  * evaluation count. The count includes only calls to `f` actually made, i.e. it excludes the
  * endpoint values supplied through `options.fa` and `options.fb`.
- * @throws {Error} If f(xa) and f(xb) do not have opposite signs.
+ * @throws {RangeError} If `xa` or `xb` is not finite, if `xa` and `xb` are equal, if `f(xa)` and
+ * `f(xb)` do not have opposite signs (and neither is within `tolf` of zero), or if an option is
+ * out of range.
  *
  * @example
  * ```ts
@@ -44,7 +43,7 @@ const METHOD = 'brent';
  * {
  *   method: 'brent',
  *   success: true,
- *   message: 'converged: |f(x)| below tolf',
+ *   message: '|f(x)| is at most `tolf`.',
  *   evaluations: 9,
  *   x: 0.5369737681040232,
  *   fx: 5.475264686083392e-11
@@ -68,7 +67,7 @@ const METHOD = 'brent';
  * {
  *   method: 'brent',
  *   success: true,
- *   message: 'converged: |f(x)| below tolf',
+ *   message: '|f(x)| is at most `tolf`.',
  *   evaluations: 10,
  *   x: 0.5369737680962301,
  *   fx: -2.220446049250313e-16
@@ -77,8 +76,20 @@ const METHOD = 'brent';
  */
 export function brent(f, xa, xb, options = {}) {
     const { tolx = 1e-8, tolf = 1e-8, maxIter = 50, fa: faKnown, fb: fbKnown } = options;
+    validateDistinctFinite(METHOD, 'xa', xa, 'xb', xb);
+    validateTolerance(METHOD, 'tolx', tolx);
+    validateTolerance(METHOD, 'tolf', tolf);
+    validateMaxIter(METHOD, maxIter);
     const eps = Number.EPSILON;
     let evaluations = 0;
+    const result = (success, message, x, fx) => ({
+        method: METHOD,
+        success,
+        message,
+        evaluations,
+        x,
+        fx
+    });
     let fa;
     if (faKnown === undefined) {
         fa = f(xa);
@@ -88,14 +99,7 @@ export function brent(f, xa, xb, options = {}) {
         fa = faKnown;
     }
     if (Math.abs(fa) <= tolf) {
-        return {
-            method: METHOD,
-            success: true,
-            message: 'converged: |f(xa)| below tolf',
-            evaluations,
-            x: xa,
-            fx: fa
-        };
+        return result(true, '|f(xa)| is at most `tolf`.', xa, fa);
     }
     let fb;
     if (fbKnown === undefined) {
@@ -106,17 +110,16 @@ export function brent(f, xa, xb, options = {}) {
         fb = fbKnown;
     }
     if (Math.abs(fb) <= tolf) {
-        return {
-            method: METHOD,
-            success: true,
-            message: 'converged: |f(xb)| below tolf',
-            evaluations,
-            x: xb,
-            fx: fb
-        };
+        return result(true, '|f(xb)| is at most `tolf`.', xb, fb);
+    }
+    if (Number.isNaN(fa)) {
+        return result(false, 'f(xa) is NaN.', xa, fa);
+    }
+    if (Number.isNaN(fb)) {
+        return result(false, 'f(xb) is NaN.', xb, fb);
     }
     if (Math.sign(fa) === Math.sign(fb)) {
-        throw new Error(`${METHOD}: root is not bracketed (f(xa) and f(xb) must have opposite signs)`);
+        throw new RangeError(`${METHOD}: root is not bracketed (f(xa) and f(xb) must have opposite signs).`);
     }
     let xc = xb;
     let fc = fb;
@@ -140,24 +143,10 @@ export function brent(f, xa, xb, options = {}) {
         const tol1 = 2 * eps * Math.abs(xb) + 0.5 * tolx;
         const m = 0.5 * (xc - xb);
         if (Math.abs(fb) <= tolf) {
-            return {
-                method: METHOD,
-                success: true,
-                message: 'converged: |f(x)| below tolf',
-                evaluations,
-                x: xb,
-                fx: fb
-            };
+            return result(true, '|f(x)| is at most `tolf`.', xb, fb);
         }
         if (Math.abs(m) <= tol1) {
-            return {
-                method: METHOD,
-                success: true,
-                message: 'converged: bracket half-width below tolx',
-                evaluations,
-                x: xb,
-                fx: fb
-            };
+            return result(true, 'Bracket width is at most `tolx`.', xb, fb);
         }
         if (Math.abs(e) >= tol1 && Math.abs(fa) > Math.abs(fb)) {
             const s = fb / fa;
@@ -202,14 +191,9 @@ export function brent(f, xa, xb, options = {}) {
         }
         fb = f(xb);
         evaluations++;
+        if (Number.isNaN(fb)) {
+            return result(false, `f is NaN at x = ${xb}.`, xb, fb);
+        }
     }
-    return {
-        method: METHOD,
-        success: false,
-        message: `did not converge: reached maxIter (${maxIter}) without meeting tolx/tolf`,
-        evaluations,
-        x: xb,
-        fx: fb
-    };
+    return result(false, `Maximum number of iterations (${maxIter}) reached.`, xb, fb);
 }
-//# sourceMappingURL=brent.js.map

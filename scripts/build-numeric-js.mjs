@@ -1,23 +1,15 @@
 #!/usr/bin/env node
 /**
- * Builds the numerics-js submodule (vendor/numerics-js) and copies its
- * compiled ESM output into static/js/numeric-js, replacing the vendored
- * library wholesale (this folder contains nothing else).
+ * Copies the installed numerics-js ESM output into static/js/numeric-js,
+ * replacing the vendored library wholesale (this folder contains nothing else).
  */
-import { execFileSync } from 'node:child_process';
 import { cp, mkdir, readdir, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const rootDir = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-const vendorDir = path.join(rootDir, 'vendor', 'numerics-js');
-const distDir = path.join(vendorDir, 'dist');
+const distDir = path.join(rootDir, 'node_modules', 'numerics-js', 'dist');
 const targetDir = path.join(rootDir, 'static', 'js', 'numeric-js');
-
-function run(cmd, args, cwd) {
-    // Trusted, hardcoded args only; shell needed on Windows to resolve npm.cmd.
-    execFileSync(cmd, args, { cwd, stdio: 'inherit', shell: process.platform === 'win32' });
-}
 
 async function copyJs(srcDir, destDir) {
     await mkdir(destDir, { recursive: true });
@@ -32,12 +24,8 @@ async function copyJs(srcDir, destDir) {
     }
 }
 
-console.log('Building numerics-js...');
-// Always reinstall from the lockfile: a stale node_modules would miss new devDependencies.
-run('npm', ['ci'], vendorDir);
-run('npm', ['run', 'build'], vendorDir);
-
-console.log('Vendoring compiled output into static/js/numeric-js...');
+await readdir(distDir);
+console.log('Syncing numerics-js into static/js/numeric-js...');
 await rm(targetDir, { recursive: true, force: true });
 await copyJs(distDir, targetDir);
 

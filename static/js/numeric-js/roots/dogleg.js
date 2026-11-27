@@ -1,4 +1,6 @@
 import { Vector } from '../linalg/Vector.js';
+import { clip } from '../math/clip.js';
+import { ARMIJO_ALPHA, relativeStepLength } from './common.js';
 /** Codes for the status of the trust region step and update. */
 var TrustState;
 (function (TrustState) {
@@ -9,12 +11,12 @@ var TrustState;
     TrustState[TrustState["Start"] = 4] = "Start";
 })(TrustState || (TrustState = {}));
 /**
- * Perform a dogleg step.
+ * Performs a trust-region step with the double-dogleg strategy.
  *
- * This function performs a trust-region step along a path that
- * interpolates between the Cauchy (steepest-descent) point and the
- * quasi-Newton step, adapting the trust-region radius from iteration to
- * iteration.
+ * The step follows a path that interpolates between the Cauchy (steepest-descent) point and the
+ * quasi-Newton step, subject to the trust-region radius `ctx.trustLen`, which is adapted from
+ * iteration to iteration. The result has `success: false` if no acceptable step was found, which
+ * includes the case where the step becomes shorter than `tolx` (relative).
  *
  * A trial point at which the objective is not finite (`NaN` or `±Infinity`)
  * is treated as a rejected step and the trust-region radius is reduced. After
@@ -26,8 +28,10 @@ var TrustState;
  * *   J.E. Dennis Jr., R.B. Schnabel, "Numerical Methods for Unconstrained
  *     Optimization and Nonlinear Equations", SIAM, 1996.
  *
+ * @internal
+ *
  * @param ctx Global-step context containing the objective, current iterate, search direction, and scaling information. `ctx.trustLen` carries the trust-region radius across calls — see `GlobalStepContext.trustLen`.
- * @returns A `GlobalStepResult` object containing the updated state, evaluation metrics, and the updated trust-region radius (`trustLen`).
+ * @returns A `GlobalStepResult` with the accepted iterate and its objective values, and the updated trust-region radius (`trustLen`).
  */
 export function dogleg(ctx) {
     const { fN, p, xc, fc, gc, R, tolx, sclx, maxLen } = ctx;
@@ -59,11 +63,12 @@ export function dogleg(ctx) {
             isNewtStep = false;
             if (first) {
                 first = false;
-                const alpha = gc.div(sclx).norm() ** 2;
-                const beta = R.mulVec(gc.div(sclx.mult(sclx))).norm() ** 2;
-                sSD = gc.div(sclx).mult(-(alpha / beta));
-                cauchyLen = (alpha * Math.sqrt(alpha)) / beta;
-                eta = 0.2 + (0.8 * alpha ** 2) / (beta * Math.abs(gc.dot(p)));
+                // Cauchy point: minimizer of the quadratic model along the scaled steepest descent.
+                const gNormSq = gc.div(sclx).norm() ** 2;
+                const RgNormSq = R.mulVec(gc.div(sclx.mult(sclx))).norm() ** 2;
+                sSD = gc.div(sclx).mult(-(gNormSq / RgNormSq));
+                cauchyLen = (gNormSq * Math.sqrt(gNormSq)) / RgNormSq;
+                eta = 0.2 + (0.8 * gNormSq ** 2) / (RgNormSq * Math.abs(gc.dot(p)));
                 v = p.mult(sclx).mult(eta).sub(sSD);
                 if (trustLen <= 0.0) {
                     trustLen = Math.min(cauchyLen, maxLen);
@@ -104,7 +109,8 @@ export function dogleg(ctx) {
     };
 }
 /**
- * Perform trust-region update.
+ * Evaluates the trial step `s`, decides whether to accept, reject or expand it, and updates the
+ * trust-region radius accordingly.
  *
  * **References**
  *
@@ -129,37 +135,23 @@ export function dogleg(ctx) {
  * @returns The updated state, trust-region radius, iterate, and bookkeeping needed for the next sub-iteration.
  */
 function updateTrustRegion(fN, xc, fc, gc, R, s, tolx, sclx, maxLen, trustLen, isNewtStep, state, xpPrev, fpPrev, FpPrev) {
-    const alpha = 1e-4;
     let wasMaxStep = false;
     const stepLen = sclx.mult(s).norm();
     const slope = gc.dot(s);
     let xp = xc.add(s);
-    const res = fN(xp);
-    let fp;
-    let Fp;
-    if (Array.isArray(res)) {
-        fp = res[0];
-        Fp = res[1];
-    }
-    else {
-        fp = res;
-        Fp = new Vector(0);
-    }
+    let [fp, Fp] = fN(xp);
     const df = fp - fc;
     const finite = Number.isFinite(fp);
-    if (state === TrustState.ExploratorySuccess && (!finite || fp >= fpPrev || df > alpha * slope)) {
+    if (state === TrustState.ExploratorySuccess &&
+        (!finite || fp >= fpPrev || df > ARMIJO_ALPHA * slope)) {
         state = TrustState.Accepted;
         xp = xpPrev;
         fp = fpPrev;
         Fp = FpPrev;
         trustLen *= 0.5;
     }
-    else if (!finite || df >= alpha * slope) {
-        const rLen = s
-            .abs()
-            .div(xp.abs().map((val, idx) => Math.max(val, 1 / sclx.get(idx))))
-            .max();
-        if (rLen < tolx) {
+    else if (!finite || df >= ARMIJO_ALPHA * slope) {
+        if (relativeStepLength(s, xp, sclx) < tolx) {
             state = TrustState.Convergence;
             xp = xc;
         }
@@ -167,7 +159,7 @@ function updateTrustRegion(fN, xc, fc, gc, R, s, tolx, sclx, maxLen, trustLen, i
             state = TrustState.Rejected;
             if (finite) {
                 const raw = (-slope * stepLen) / (2 * (df - slope));
-                trustLen = Math.min(Math.max(raw, 0.1 * trustLen), 0.5 * trustLen);
+                trustLen = clip(raw, 0.1 * trustLen, 0.5 * trustLen);
             }
             else {
                 // Non-finite objective value: no model to interpolate, shrink strongly.
@@ -203,4 +195,3 @@ function updateTrustRegion(fN, xc, fc, gc, R, s, tolx, sclx, maxLen, trustLen, i
     }
     return { state, wasMaxStep, trustLen, xp, fp, Fp, xpPrev, fpPrev, FpPrev };
 }
-//# sourceMappingURL=dogleg.js.map

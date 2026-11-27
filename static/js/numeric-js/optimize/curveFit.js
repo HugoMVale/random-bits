@@ -26,17 +26,21 @@ const EPS = Number.EPSILON;
  *
  * @param f Model function `f(x, p)`, returning a `Vector` with the predicted `y` at every
  * point of `x` (the same length as `x`) for the parameter vector `p`.
- * @param xdata Independent variable values, `m` points in a `Vector`.
- * @param ydata Observed values, `m` points in a `Vector`.
- * @param p0 Initial guess for the parameters, a `Vector` with `n <= m` components.
+ * @param xdata Independent variable values, `m` points: a `Vector`, a plain `number[]` or a
+ * `Float64Array`. The model `f` receives them as a `Vector`.
+ * @param ydata Observed values, `m` points, in any of the forms accepted for `xdata`.
+ * @param p0 Initial guess for the parameters, with `n <= m` components: a `Vector`, a plain
+ * `number[]` or a `Float64Array`.
  * @param options Configuration options; see {@link CurveFitOptions}.
  * @returns A {@link CurveFitResult} with the optimal parameters, their covariance and
  * diagnostics.
+ * @throws {TypeError} If `xdata`, `ydata`, `p0`, `options.sigma` or `options.sclx` is not a
+ * `VectorLike`.
  * @throws {RangeError} If `xdata` and `ydata` (or `sigma`) have different lengths, if `p0`
  * has no components, if there are fewer data points than parameters, if `f` does not return
- * `m` components, if `jac` does not return an `m x n` matrix, or for the invalid options
- * listed in {@link levenbergMarquardt}.
- * @throws {Error} If `sigma` or `sclx` contains a value that is not strictly positive.
+ * `m` components, if `jac` does not return an `m x n` matrix, if `sigma` contains a value
+ * that is not strictly positive, or for the invalid options listed in
+ * {@link levenbergMarquardt} (which include a non-positive `sclx`).
  *
  * @example
  * ```ts
@@ -44,10 +48,10 @@ const EPS = Number.EPSILON;
  * import { curveFit } from 'numerics-js/optimize';
  *
  * // Fit `y = a*exp(-b*t)` to noisy data.
- * const t = Vector.from([0, 1, 2, 3, 4, 5]);
- * const y = Vector.from([3.02, 1.81, 1.12, 0.66, 0.41, 0.24]);
+ * const t = [0, 1, 2, 3, 4, 5];
+ * const y = [3.02, 1.81, 1.12, 0.66, 0.41, 0.24];
  * const model = (t: Vector, p: Vector) => t.map((ti) => p.get(0) * Math.exp(-p.get(1) * ti));
- * const result = curveFit(model, t, y, Vector.from([1, 1]));
+ * const result = curveFit(model, t, y, [1, 1]);
  * console.log(result);
  * ```
  *
@@ -57,7 +61,7 @@ const EPS = Number.EPSILON;
  *   method: 'Curve fit by Levenberg-Marquardt (Trust region, Adaptive scaling)',
  *   success: true,
  *   message: 'Both the actual and predicted relative reductions in ||f||² are at most tolf.',
- *   evaluationsFunction: 23,
+ *   evaluations: 23,
  *   evaluationsJacobian: 0,
  *   iterations: 7,
  *   p: Vector {
@@ -92,19 +96,19 @@ const EPS = Number.EPSILON;
  * ```
  */
 export function curveFit(f, xdata, ydata, p0, options = {}) {
-    const x = xdata;
-    const y = ydata;
-    const p0v = p0.copy();
+    const x = Vector.asVector(xdata);
+    const y = Vector.asVector(ydata);
+    const p0v = Vector.asVector(p0); // `levenbergMarquardt` takes its own copy
     const m = x.size;
     const n = p0v.size;
     if (n === 0) {
-        throw new RangeError('curveFit: p0 must have at least one component');
+        throw new RangeError('curveFit: p0 must have at least one component.');
     }
     if (y.size !== m) {
-        throw new RangeError(`curveFit: xdata and ydata must have the same length, got ${m} and ${y.size}`);
+        throw new RangeError(`curveFit: xdata and ydata must have the same length, got ${m} and ${y.size}.`);
     }
     if (m < n) {
-        throw new RangeError(`curveFit: at least as many data points as parameters are required, got ${m} points and ${n} parameters`);
+        throw new RangeError(`curveFit: at least as many data points as parameters are required, got ${m} points and ${n} parameters.`);
     }
     // Weights, 1/sigma.
     const { sigma: sigmaOption, absoluteSigma = false, jac, jacFinal = false, ...lmOptions } = options;
@@ -113,13 +117,13 @@ export function curveFit(f, xdata, ydata, p0, options = {}) {
         sigma = Vector.ones(m);
     }
     else {
-        sigma = sigmaOption;
+        sigma = Vector.asVector(sigmaOption);
         if (sigma.size !== m) {
-            throw new RangeError(`curveFit: sigma must have the same length as ydata (${m}), got ${sigma.size}`);
+            throw new RangeError(`curveFit: sigma must have the same length as ydata (${m}), got ${sigma.size}.`);
         }
         for (let i = 0; i < m; i++) {
             if (!(sigma.get(i) > 0))
-                throw new Error('curveFit: sigma must contain strictly positive values');
+                throw new RangeError('curveFit: sigma must contain strictly positive values.');
         }
     }
     const unweighted = sigmaOption === undefined;
@@ -127,7 +131,7 @@ export function curveFit(f, xdata, ydata, p0, options = {}) {
     const residualFunction = (p) => {
         const fx = f(x, p);
         if (fx.size !== m) {
-            throw new RangeError(`curveFit: f must return one value per data point (${m}), got ${fx.size}`);
+            throw new RangeError(`curveFit: f must return one value per data point (${m}), got ${fx.size}.`);
         }
         const r = new Vector(m);
         for (let i = 0; i < m; i++) {
@@ -142,7 +146,7 @@ export function curveFit(f, xdata, ydata, p0, options = {}) {
         ? (p) => {
             const Jf = jac(x, p);
             if (Jf.rows !== m || Jf.cols !== n) {
-                throw new RangeError(`curveFit: jac must return a ${m}x${n} matrix, got ${Jf.rows}x${Jf.cols}`);
+                throw new RangeError(`curveFit: jac must return a ${m}x${n} matrix, got ${Jf.rows}x${Jf.cols}.`);
             }
             const J = new Matrix(m, n);
             for (let i = 0; i < m; i++) {
@@ -174,7 +178,7 @@ export function curveFit(f, xdata, ydata, p0, options = {}) {
         method: lm.method.replace('Levenberg-Marquardt', 'Curve fit by Levenberg-Marquardt'),
         success: lm.success,
         message: lm.message,
-        evaluationsFunction: lm.evaluationsFunction,
+        evaluations: lm.evaluations,
         evaluationsJacobian: lm.evaluationsJacobian,
         iterations: lm.iterations,
         p,
@@ -227,4 +231,3 @@ function parameterCovariance(J, rss, dof, absoluteSigma) {
     }
     return cov;
 }
-//# sourceMappingURL=curveFit.js.map

@@ -260,4 +260,3 @@ export function lmpar(n, r, perm, diag, qtb, delta, par, x, sdiag, wa1, wa2, wa3
     }
     return par;
 }
-//# sourceMappingURL=lmpar.js.map

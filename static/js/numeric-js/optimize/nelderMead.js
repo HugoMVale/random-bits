@@ -51,16 +51,16 @@ function simplexExtremes(fx) {
  * algorithm.
  *
  * The Nelder-Mead simplex algorithm is a derivative-free method for unconstrained
- * minimization of multivariate functions. It maintains a simplex of `N+1` vertices in
- * `N`-dimensional space and iteratively updates this simplex based on the function values
+ * minimization of multivariate functions. It maintains a simplex of `n+1` vertices in
+ * `n`-dimensional space and iteratively updates this simplex based on the function values
  * at the vertices.
  *
  * The initial simplex is aligned with the coordinate axes. For each coordinate, the
  * corresponding simplex vertex offset is:
  *
- * `dx[i] = 0.05 * max(|x0[i]|, 1/scale[i])`
+ * `dx[i] = 0.05 * max(|x0[i]|, 1/sclx[i])`
  *
- * where `x0` is the initial guess and `scale[i]` is the scaling factor associated with
+ * where `x0` is the initial guess and `sclx[i]` is the scaling factor associated with
  * variable `x[i]`. Therefore, it is important that `x0` and/or `sclx` reflect the expected
  * scale of the variables. If `sclx` is not provided, the variable scaling is inferred
  * from `x0`.
@@ -68,20 +68,22 @@ function simplexExtremes(fx) {
  * Results are validated against `scipy.optimize.minimize` with `method="Nelder-Mead"`.
  * See the [comparison table](https://github.com/HugoMVale/numerics-js/blob/main/benchmarks/optimize/nelderMead.scipy.benchmark.md).
  *
- * References:
+ * **References**
  * - Nelder, J. A.; Mead, R. A Simplex Method for Function Minimization.
  *   Comput. J. 1965, 7, 308-313.
  * - Gao, F.; Han, L. Implementing the Nelder-Mead Simplex Algorithm with
  *   Adaptive Parameters. Comput. Optim. Appl. 2012, 51, 259-277.
  *
- *
  * @param f Objective function to minimize.
- * @param x0 Initial guess for the optimum. If no user-defined `sclx` is
- * provided, the scaling factors will be determined from this value.
+ * @param x0 Initial guess for the minimum: a `Vector`, a plain `number[]` or a `Float64Array`.
+ * If no user-defined `sclx` is provided, the scaling factors are determined from this value.
  * @param options Optional settings; see {@link NelderMeadOptions}.
- * @returns The optimize result.
- * @throws {RangeError} If `x0` has no components or `maxIter` is not a
- * non-negative integer.
+ * @returns A {@link NelderMeadResult} with the best point found and convergence information.
+ * @throws {TypeError} If `x0` or `options.sclx` is not a `VectorLike`.
+ * @throws {RangeError} If `x0` has no components or non-finite values, if `options.sclx`
+ * does not have as many components as `x0` or contains values that are not finite and strictly
+ * positive, if `tolx`, `tolf` or `maxFunEvals` is negative or `NaN`, or if `maxIter` is not a
+ * strictly positive integer.
  *
  * @example
  * ```ts
@@ -90,9 +92,9 @@ function simplexExtremes(fx) {
  *
  * // Find the minimum of `f(x) = (x0 - 100)^2 + (x1 - 1e10)^2`
  * const f = (x: Vector): number => (x.get(0) - 1e2) ** 2 + (x.get(1) - 1e10) ** 2;
- * const result = nelderMead(f, Vector.from([1, 1e8]));
+ * const result = nelderMead(f, [1, 1e8]);
  * // or, with explicit options:
- * // const result = nelderMead(f, Vector.from([1, 1e8]), { tolx: 1e-10, adaptive: false });
+ * // const result = nelderMead(f, [1, 1e8], { tolx: 1e-10, adaptive: false });
  * console.log(result);
  * ```
  *
@@ -102,23 +104,52 @@ function simplexExtremes(fx) {
  *   success: true,
  *   message: 'Function value spread is less than `tolf`.',
  *   evaluations: 225,
- *   x: Vector [ 99.99998642148125, 9999999999.999956 ],
+ *   iterations: 121,
+ *   x: Vector {
+ *     data: Float64Array(2) [ 99.99998642148125, 9999999999.999956 ]
+ *   },
  *   fx: 2.1088669603067145e-9
  * }
  * ```
  */
 export function nelderMead(f, x0, options = {}) {
     const { tolx = 1e-8, tolf = 1e-8, sclx, maxIter, maxFunEvals, adaptive = true, callback } = options;
-    const x0v = x0.copy();
+    const x0v = Vector.asVector(x0);
     const n = x0v.size;
     if (n === 0) {
-        throw new RangeError('nelderMead: x0 must have at least one component');
+        throw new RangeError('nelderMead: x0 must have at least one component.');
     }
-    const xScale = sclx !== undefined ? sclx.map(Math.abs) : defaultScale(x0v);
+    for (let i = 0; i < n; i++) {
+        if (!Number.isFinite(x0v.get(i))) {
+            throw new RangeError(`nelderMead: x0 must be finite, got ${x0v.get(i)} at index ${i}.`);
+        }
+    }
+    if (!(tolx >= 0) || !(tolf >= 0)) {
+        throw new RangeError(`nelderMead: tolx and tolf must be non-negative, got ${tolx} and ${tolf}.`);
+    }
+    let xScale;
+    if (sclx === undefined) {
+        xScale = defaultScale(x0v);
+    }
+    else {
+        xScale = Vector.asVector(sclx, true);
+        if (xScale.size !== n) {
+            throw new RangeError(`nelderMead: sclx must have ${n} components, got ${xScale.size}.`);
+        }
+        for (let i = 0; i < n; i++) {
+            const value = xScale.get(i);
+            if (!(value > 0 && Number.isFinite(value))) {
+                throw new RangeError(`nelderMead: sclx must contain finite, strictly positive values, got ${value} at index ${i}.`);
+            }
+        }
+    }
     const iterLimit = maxIter ?? 200 * n;
     const fevalLimit = maxFunEvals ?? 200 * n;
-    if (!Number.isInteger(iterLimit) || iterLimit < 0) {
-        throw new RangeError(`nelderMead: maxIter must be a non-negative integer, got ${iterLimit}`);
+    if (!Number.isInteger(iterLimit) || iterLimit < 1) {
+        throw new RangeError(`nelderMead: maxIter must be a strictly positive integer, got ${iterLimit}.`);
+    }
+    if (!(fevalLimit >= 0)) {
+        throw new RangeError(`nelderMead: maxFunEvals must be non-negative, got ${fevalLimit}.`);
     }
     // Algorithm parameters
     let a, b, c, d;
@@ -150,7 +181,7 @@ export function nelderMead(f, x0, options = {}) {
         fx.data[k] = f(x.row(k));
     }
     let nFev = n + 1;
-    // Main optimize loop
+    // Main loop
     let nIter = 0;
     let success = false;
     let message = '';
@@ -209,7 +240,7 @@ export function nelderMead(f, x0, options = {}) {
         const xr = xc
             .copy()
             .multSelf(1 + a)
-            .addScaled(xWorst, -a);
+            .addScaledSelf(xWorst, -a);
         const fr = f(xr);
         nFev++;
         let doShrink = false;
@@ -221,7 +252,7 @@ export function nelderMead(f, x0, options = {}) {
             const xe = xc
                 .copy()
                 .multSelf(1 + a * b)
-                .addScaled(xWorst, -a * b);
+                .addScaledSelf(xWorst, -a * b);
             const fe = f(xe);
             nFev++;
             if (fe < fr) {
@@ -237,7 +268,7 @@ export function nelderMead(f, x0, options = {}) {
             const xoc = xc
                 .copy()
                 .multSelf(1 + a * c)
-                .addScaled(xWorst, -a * c);
+                .addScaledSelf(xWorst, -a * c);
             const foc = f(xoc);
             nFev++;
             if (foc <= fr) {
@@ -252,7 +283,7 @@ export function nelderMead(f, x0, options = {}) {
             const xic = xc
                 .copy()
                 .multSelf(1 - a * c)
-                .addScaled(xWorst, a * c);
+                .addScaledSelf(xWorst, a * c);
             const fic = f(xic);
             nFev++;
             if (fic < fmax) {
@@ -270,7 +301,7 @@ export function nelderMead(f, x0, options = {}) {
                 const xs = x
                     .row(k)
                     .multSelf(d)
-                    .addScaled(xmin, 1 - d);
+                    .addScaledSelf(xmin, 1 - d);
                 x.setRow(k, xs);
                 fx.data[k] = f(xs);
                 nFev++;
@@ -282,8 +313,8 @@ export function nelderMead(f, x0, options = {}) {
         success,
         message,
         evaluations: nFev,
+        iterations: nIter,
         x: xmin,
         fx: fmin
     };
 }
-//# sourceMappingURL=nelderMead.js.map

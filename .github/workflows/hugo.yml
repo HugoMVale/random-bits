@@ -37,7 +37,7 @@ jobs:
         with:
           node-version: 24
 
-      - name: Install JavaScript tooling
+      - name: Install JavaScript dependencies
         run: npm ci
 
       - name: Lint JavaScript
@@ -46,7 +46,7 @@ jobs:
       - name: Check formatting
         run: npm run format:check
 
-      - name: Build numeric-js
+      - name: Sync numeric-js
         run: npm run build:numeric-js
 
       - name: Install Hugo CLI

@@ -1,3 +1,6 @@
+import { DEFAULT_ATOL, DEFAULT_RTOL, isCloseScalar } from '../math/isClose.js';
+import { clip } from '../math/clip.js';
+import { checkCloseOptions, sqrtOrScaled } from './scalar.js';
 /**
  * Abstract base class for N-dimensional arrays backed by a flat
  * `Float64Array`. Holds every operation that needs no knowledge of the
@@ -7,7 +10,7 @@
  * `argmin`/`argmax`, axis-aware reductions, etc.) belongs on the
  * concrete subclasses (`Vector`, `Matrix`), not here.
  *
- * Subclasses provide two hooks so the arithmetic family can be written
+ * Subclasses provide three hooks so the arithmetic family can be written
  * once, using TypeScript's polymorphic `this` type, and still return the
  * correct concrete type with no casting:
  * - `_checkSameShape`: validates that another instance has a compatible
@@ -16,6 +19,12 @@
  * - `_create`: constructs a new instance of the concrete subclass wrapping
  *   a given `Float64Array`, without re-running the public constructor's
  *   argument-parsing logic.
+ * - `_className`: names the concrete subclass in error messages.
+ *
+ * Norms are deliberately not declared here: the infinity and 1-norms mean
+ * different things for a vector and for a matrix (entrywise vs. induced), so
+ * `Vector` and `Matrix` each define them. `norm()` is the Euclidean norm of
+ * the flat buffer (the Frobenius norm for a matrix).
  */
 export class ArrayND {
     /**
@@ -173,7 +182,7 @@ export class ArrayND {
      * @param min The lower bound.
      * @param max The upper bound.
      * @returns A new instance with every element clamped to `[min, max]`.
-     * @throws {RangeError} If `min > max`.
+     * @throws {RangeError} If `min > max` or either bound is NaN.
      *
      * @example
      * ```ts
@@ -190,12 +199,12 @@ export class ArrayND {
      * ```
      */
     clip(min, max) {
-        if (min > max) {
-            throw new RangeError(`${this._className()}.clip: min (${min}) must be <= max (${max})`);
+        if (!(min <= max)) {
+            throw new RangeError(`${this._className()}.clip: min (${min}) must be <= max (${max}).`);
         }
         const res = this._create(new Float64Array(this.data.length));
         for (let i = 0; i < this.data.length; i++)
-            res.data[i] = Math.min(Math.max(this.data[i], min), max);
+            res.data[i] = clip(this.data[i], min, max);
         return res;
     }
     addSelf(x) {
@@ -334,7 +343,7 @@ export class ArrayND {
      * @param min The lower bound.
      * @param max The upper bound.
      * @returns `this`, for chaining.
-     * @throws {RangeError} If `min > max`.
+     * @throws {RangeError} If `min > max` or either bound is NaN.
      *
      * @example
      * ```ts
@@ -355,11 +364,11 @@ export class ArrayND {
      * ```
      */
     clipSelf(min, max) {
-        if (min > max) {
-            throw new RangeError(`${this._className()}.clipSelf: min (${min}) must be <= max (${max})`);
+        if (!(min <= max)) {
+            throw new RangeError(`${this._className()}.clipSelf: min (${min}) must be <= max (${max}).`);
         }
         for (let i = 0; i < this.data.length; i++)
-            this.data[i] = Math.min(Math.max(this.data[i], min), max);
+            this.data[i] = clip(this.data[i], min, max);
         return this;
     }
     // -----------------------------------------------------------------
@@ -441,26 +450,21 @@ export class ArrayND {
         return true;
     }
     /**
-     * Tests whether a single pair of elements is "close": `a` (from
-     * `this`) is close to `b` (from the argument) if
-     * `|a - b| <= atol + rtol * |b|`. Shared by `isClose` (which needs
-     * every element's result) and `allClose` (which only needs the first
-     * failure, if any, and stops there).
-     */
-    static _closeAt(a, b, rtol, atol) {
-        return Math.abs(a - b) <= atol + rtol * Math.abs(b);
-    }
-    /**
      * Elementwise tolerance comparison. An element `a` (from `this`) is
      * close to `b` (from `x`) if `|a - b| <= atol + rtol * |b|`. Note this
      * is **not symmetric**: `rtol` scales `x`'s elements only, so in
-     * general `a.isClose(b) !== b.isClose(a)`. NaN elements are never
-     * close to anything, including other NaNs.
+     * general `a.isClose(b) !== b.isClose(a)`. Exactly equal elements are
+     * always close, including equal infinities, while an infinite element
+     * of `x` is close to nothing but itself. NaN elements are never close
+     * to anything, including other NaNs.
      * @param x The other instance. Must be shape-compatible with this one.
-     * @param rtol Relative tolerance, applied to `x`'s elements.
-     * @param atol Absolute tolerance.
+     * @param options Tolerances: `atol` (absolute, default `1e-8`) and `rtol` (relative, applied
+     * to `x`'s elements, default `1e-5`).
      * @returns A boolean array, one entry per element of the flat buffer.
-     * @throws {RangeError} If `x` is not shape-compatible with this instance.
+     * @throws {RangeError} If `x` is not shape-compatible with this instance, or `atol` or `rtol`
+     * is negative or `NaN`.
+     * @throws {TypeError} If `x` is not an instance of the same class, or `options` is not an
+     * object, or `atol` or `rtol` is not a number.
      *
      * @example
      * ```ts
@@ -478,26 +482,31 @@ export class ArrayND {
      * [ true, true, true, false ]
      * ```
      */
-    isClose(x, rtol = 1e-5, atol = 1e-8) {
+    isClose(x, options) {
         this._checkSameShape(x, 'isClose');
+        checkCloseOptions(options, `${this._className()}.isClose`);
+        const atol = options?.atol ?? DEFAULT_ATOL;
+        const rtol = options?.rtol ?? DEFAULT_RTOL;
         const result = new Array(this.data.length);
         for (let i = 0; i < this.data.length; i++) {
-            result[i] = ArrayND._closeAt(this.data[i], x.data[i], rtol, atol);
+            result[i] = isCloseScalar(this.data[i], x.data[i], atol, rtol);
         }
         return result;
     }
     /**
      * Checks whether this instance is close to another across *every*
      * element, using the same `|a - b| <= atol + rtol * |b|` test as
-     * `isClose` (same asymmetry, same NaN handling). Unlike
-     * `isClose(x, rtol, atol).every(Boolean)`, this stops at the first
+     * `isClose` (same asymmetry, same handling of infinities and NaN). Unlike
+     * `isClose(x, options).every(Boolean)`, this stops at the first
      * non-close pair instead of computing and allocating a full result
      * array first.
      * @param x The other instance. Must be shape-compatible with this one.
-     * @param rtol Relative tolerance, applied to `x`'s elements.
-     * @param atol Absolute tolerance.
+     * @param options Tolerances, as for `isClose`.
      * @returns `true` if every element of `this` is close to the corresponding element of `x`.
-     * @throws {RangeError} If `x` is not shape-compatible with this instance.
+     * @throws {RangeError} If `x` is not shape-compatible with this instance, or `atol` or `rtol`
+     * is negative or `NaN`.
+     * @throws {TypeError} If `x` is not an instance of the same class, or `options` is not an
+     * object, or `atol` or `rtol` is not a number.
      *
      * @example
      * ```ts
@@ -515,10 +524,13 @@ export class ArrayND {
      * false
      * ```
      */
-    allClose(x, rtol = 1e-5, atol = 1e-8) {
+    allClose(x, options) {
         this._checkSameShape(x, 'allClose');
+        checkCloseOptions(options, `${this._className()}.allClose`);
+        const atol = options?.atol ?? DEFAULT_ATOL;
+        const rtol = options?.rtol ?? DEFAULT_RTOL;
         for (let i = 0; i < this.data.length; i++) {
-            if (!ArrayND._closeAt(this.data[i], x.data[i], rtol, atol))
+            if (!isCloseScalar(this.data[i], x.data[i], atol, rtol))
                 return false;
         }
         return true;
@@ -572,37 +584,7 @@ export class ArrayND {
      * ```
      */
     norm() {
-        return Math.sqrt(this.normSq());
-    }
-    /**
-     * Computes the entrywise infinity norm: the largest absolute value
-     * among the flat buffer's entries, `max_i |data[i]|`. For a `Vector`,
-     * this is the standard vector infinity norm. `Matrix` overrides this
-     * with the induced/operator infinity norm (the largest absolute row
-     * sum) instead, which is the conventional meaning for matrices — see
-     * `Matrix.normInf()`.
-     * @returns The largest absolute entry, or `0` for an all-zero array.
-     *
-     * @example
-     * ```ts
-     * import { Vector } from 'numerics-js/linalg';
-     *
-     * console.log(Vector.from([1, -5, 3]).normInf());
-     * ```
-     *
-     * Output:
-     * ```text
-     * 5
-     * ```
-     */
-    normInf() {
-        let m = 0;
-        for (let i = 0; i < this.data.length; i++) {
-            const v = Math.abs(this.data[i]);
-            if (v > m)
-                m = v;
-        }
-        return m;
+        return sqrtOrScaled(this.normSq(), this.data);
     }
     /**
      * Computes the elementwise (Frobenius, for `Matrix`) inner product of
@@ -610,6 +592,7 @@ export class ArrayND {
      * @param x The other instance. Must be shape-compatible with this one.
      * @returns The scalar `this · x`, summed over every element of the flat buffer.
      * @throws {RangeError} If `x` is not shape-compatible with this instance.
+     * @throws {TypeError} If `x` is not an instance of the same class.
      *
      * @example
      * ```ts
@@ -640,6 +623,7 @@ export class ArrayND {
      * @param x The other instance. Must be shape-compatible with this one.
      * @returns The distance between `this` and `x`.
      * @throws {RangeError} If `x` is not shape-compatible with this instance.
+     * @throws {TypeError} If `x` is not an instance of the same class.
      *
      * @example
      * ```ts
@@ -663,7 +647,7 @@ export class ArrayND {
             const d = this.data[i] - x.data[i];
             sum += d * d;
         }
-        return Math.sqrt(sum);
+        return sqrtOrScaled(sum, this.data, x.data);
     }
     // -----------------------------------------------------------------
     // Pure, array-level reducers: operate on any Float64Array, not just
@@ -675,6 +659,7 @@ export class ArrayND {
     // -----------------------------------------------------------------
     /**
      * Sums every element of `a`.
+     * @param a The array to reduce.
      * @returns The sum, or `0` if `a` is empty.
      */
     static _sumArr(a) {
@@ -685,6 +670,7 @@ export class ArrayND {
     }
     /**
      * Computes the arithmetic mean of every element of `a`.
+     * @param a The array to reduce.
      * @returns The mean, or `NaN` if `a` is empty.
      */
     static _meanArr(a) {
@@ -695,6 +681,8 @@ export class ArrayND {
      * propagates, matching `Math.min`'s semantics. Assumes `a` is
      * non-empty; callers are responsible for that check (so they can
      * produce a class-specific error message).
+     * @param a The array to reduce.
+     * @returns The smallest element, or `NaN` if any element is NaN.
      */
     static _minArr(a) {
         let m = a[0];
@@ -710,6 +698,8 @@ export class ArrayND {
      * propagates, matching `Math.max`'s semantics. Assumes `a` is
      * non-empty; callers are responsible for that check (so they can
      * produce a class-specific error message).
+     * @param a The array to reduce.
+     * @returns The largest element, or `NaN` if any element is NaN.
      */
     static _maxArr(a) {
         let m = a[0];
@@ -723,10 +713,13 @@ export class ArrayND {
     /**
      * Computes the variance of `a`'s elements: the mean of the squared
      * deviations from the mean.
+     * @param a The array to reduce.
      * @param ddof Delta degrees of freedom. The divisor used is `a.length - ddof`.
      * @returns The variance. `NaN` if `a.length - ddof <= 0`.
      */
     static _varianceArr(a, ddof) {
+        if (!(a.length - ddof > 0))
+            return NaN;
         const m = ArrayND._meanArr(a);
         let sq = 0;
         for (let i = 0; i < a.length; i++) {
@@ -737,6 +730,7 @@ export class ArrayND {
     }
     /**
      * Computes the standard deviation of `a`'s elements.
+     * @param a The array to reduce.
      * @param ddof Delta degrees of freedom, forwarded to `_varianceArr()`.
      * @returns The standard deviation. `NaN` if `a.length - ddof <= 0`.
      */
@@ -750,6 +744,8 @@ export class ArrayND {
      * `_minArr`'s NaN-propagation semantics. Assumes `a` is non-empty;
      * callers are responsible for that check (so they can produce a
      * class-specific error message).
+     * @param a The array to search.
+     * @returns The index of the smallest element, or of the first NaN if there is one.
      */
     static _argMinArr(a) {
         if (Number.isNaN(a[0]))
@@ -774,6 +770,8 @@ export class ArrayND {
      * `_maxArr`'s NaN-propagation semantics. Assumes `a` is non-empty;
      * callers are responsible for that check (so they can produce a
      * class-specific error message).
+     * @param a The array to search.
+     * @returns The index of the largest element, or of the first NaN if there is one.
      */
     static _argMaxArr(a) {
         if (Number.isNaN(a[0]))
@@ -819,7 +817,8 @@ export class ArrayND {
      */
     _minAll() {
         if (this.data.length === 0) {
-            throw new RangeError(`${this._className()}.min: cannot compute the min of an empty array`);
+            const name = this._className();
+            throw new RangeError(`${name}.min: cannot compute the min of an empty ${name.toLowerCase()}.`);
         }
         return ArrayND._minArr(this.data);
     }
@@ -831,7 +830,8 @@ export class ArrayND {
      */
     _maxAll() {
         if (this.data.length === 0) {
-            throw new RangeError(`${this._className()}.max: cannot compute the max of an empty array`);
+            const name = this._className();
+            throw new RangeError(`${name}.max: cannot compute the max of an empty ${name.toLowerCase()}.`);
         }
         return ArrayND._maxArr(this.data);
     }
@@ -869,7 +869,7 @@ export class ArrayND {
      */
     static _checkCount(count, caller, name = 'repeats') {
         if (!Number.isInteger(count) || count < 0) {
-            throw new RangeError(`${caller}: ${name} must be a non-negative integer, got ${count}`);
+            throw new RangeError(`${caller}: ${name} must be a non-negative integer, got ${count}.`);
         }
     }
     /**
@@ -877,6 +877,10 @@ export class ArrayND {
      * (`[a, b]` with `count = 2` becomes `a, a, b, b`) into `dst`,
      * starting at `dstOff`. Writes `src.length * count` elements.
      * Counts are assumed already validated.
+     * @param src The values to copy from.
+     * @param count How many times to repeat each element; must already be a valid non-negative integer.
+     * @param dst The buffer to write into.
+     * @param dstOff The index in `dst` at which writing starts.
      */
     static _repeatElements(src, count, dst, dstOff) {
         if (count === 0)
@@ -894,6 +898,10 @@ export class ArrayND {
      * (`[a, b]` with `count = 2` becomes `a, b, a, b`) into `dst`,
      * starting at `dstOff`. Writes `src.length * count` elements.
      * Counts are assumed already validated.
+     * @param src The values to copy from.
+     * @param count How many times to repeat `src`; must already be a valid non-negative integer.
+     * @param dst The buffer to write into.
+     * @param dstOff The index in `dst` at which writing starts.
      */
     static _tileArray(src, count, dst, dstOff) {
         for (let k = 0; k < count; k++)
@@ -956,12 +964,4 @@ export class ArrayND {
         this.data.fill(value);
         return this;
     }
-    /**
-     * The concrete subclass's name, used to produce precise, class-specific
-     * error messages from methods implemented here.
-     */
-    _className() {
-        return this.constructor.name;
-    }
 }
-//# sourceMappingURL=ArrayND.js.map

@@ -1,27 +1,100 @@
 import { ArrayND } from './ArrayND.js';
 import { Matrix } from './Matrix.js';
+import { asArrayLike, typeName } from './checks.js';
+import { MIN_NORMAL } from './scalar.js';
 /**
- * An N-component vector utilizing Float64Array for performance.
+ * An N-component vector of `number`s, backed by a `Float64Array`.
  *
+ * Components are addressed with zero-based indices, and the backing buffer is
+ * exposed as `data` for allocation-free loops in hot paths. Elementwise
+ * arithmetic, comparisons and the Euclidean norm are inherited from the common
+ * base of {@link Vector} and {@link Matrix}. Operations return a new
+ * `Vector` unless their name ends in `Self`, in which case they modify `this`
+ * and return it; the setters `set`, `setSub` and `fill` also modify `this`.
+ *
+ * Functions that take a numeric sequence accept any {@link VectorLike}; see
+ * {@link Vector.asVector}. Operations between two vectors (`add`, `sub`, `mult`,
+ * `div`, `dot`, `dist`, `isClose`, `outer`, ...) require a `Vector` operand and throw
+ * `TypeError` for a plain array: convert it with {@link Vector.from} first. Use {@link Vec3} when exactly three components are
+ * needed.
+ *
+ * @example
+ * ```ts
+ * import { Vector } from 'numerics-js/linalg';
+ *
+ * const zeros = new Vector(3);
+ * const v = new Vector([1, 2, 3]);
+ * console.log(zeros.toString());
+ * console.log(v.toString());
+ * ```
+ *
+ * Output:
+ * ```text
+ * Vector(0, 0, 0)
+ * Vector(1, 2, 3)
+ * ```
  */
 export class Vector extends ArrayND {
+    /** The components, as a flat zero-based buffer. Changes to it change the vector. */
     data;
-    /**
-     * @param input The dimension length (initialized to 0s) or initial data.
-     */
-    constructor(input) {
+    constructor(input, adopt) {
         super();
-        if (typeof input === 'number') {
+        if (input === null && adopt instanceof Float64Array) {
+            // Internal fast path (see `wrapUnchecked`): take the buffer as is.
+            this.data = adopt;
+        }
+        else if (typeof input === 'number') {
             if (!Number.isInteger(input)) {
-                throw new RangeError(`Vector.constructor: dimension must be an integer, got ${input}`);
+                throw new RangeError(`Vector.constructor: dimension must be an integer, got ${input}.`);
             }
             if (input < 0) {
-                throw new RangeError(`Vector.constructor: dimension must be >= 0, got ${input}`);
+                throw new RangeError(`Vector.constructor: dimension must be >= 0, got ${input}.`);
             }
+            this.data = Vector._allocate(input);
+        }
+        else if (Vector._isLengthlessIterable(input)) {
+            // An iterable without a `length` (e.g. a `Set`) is outside the declared type but
+            // harmless: let the engine consume it.
             this.data = new Float64Array(input);
         }
         else {
-            this.data = new Float64Array(input);
+            const src = asArrayLike(input, 'Vector.constructor', 'input', 'a dimension or an array-like of numbers');
+            if (!Number.isInteger(src.length) || src.length < 0) {
+                throw new RangeError(`Vector.constructor: input length must be a non-negative integer, got ${src.length}.`);
+            }
+            this.data = Vector._allocate(src.length);
+            this.data.set(src);
+        }
+    }
+    /**
+     * Whether `x` is an object that can be iterated but has no numeric `length`.
+     * @param x The constructor argument as received.
+     * @returns `true` for e.g. a `Set`; `false` for array-likes, strings and non-objects.
+     */
+    static _isLengthlessIterable(x) {
+        return (typeof x === 'object' &&
+            x !== null &&
+            typeof x.length !== 'number' &&
+            typeof x[Symbol.iterator] === 'function');
+    }
+    /**
+     * Allocates the storage of a new vector, turning the engine's own
+     * `RangeError` for an unallocatable size into a `Vector.constructor:` one.
+     * @param size The length, an integer `>= 0`.
+     * @returns A zero-filled buffer of length `size`.
+     * @throws {RangeError} If the storage cannot be allocated.
+     */
+    static _allocate(size) {
+        if (size >= 2 ** 32) {
+            throw new RangeError(`Vector.constructor: a vector of size ${size} is too large to allocate.`);
+        }
+        try {
+            return new Float64Array(size);
+        }
+        catch (e) {
+            if (!(e instanceof RangeError))
+                throw e;
+            throw new RangeError(`Vector.constructor: a vector of size ${size} is too large to allocate.`);
         }
     }
     /**
@@ -32,11 +105,15 @@ export class Vector extends ArrayND {
      * @param other The other vector.
      * @param caller Name of the public method invoking this check, used to
      * produce a precise error message (e.g. `"add"`).
+     * @throws {TypeError} If `other` is not a `Vector`.
      * @throws {RangeError} If `other.size !== this.size`.
      */
     _checkSameShape(other, caller) {
+        if (!(other instanceof Vector)) {
+            throw new TypeError(`Vector.${caller}: expected a Vector, got ${typeName(other)}.`);
+        }
         if (other.size !== this.size) {
-            throw new RangeError(`Vector.${caller}: dimension mismatch: ${this.size} vs ${other.size}`);
+            throw new RangeError(`Vector.${caller}: dimension mismatch: ${this.size} vs ${other.size}.`);
         }
     }
     /**
@@ -51,34 +128,17 @@ export class Vector extends ArrayND {
      * underscore) is the actual "don't call this unless you already hold
      * a validated, freshly-built buffer" signal: skip it and you can
      * construct a Vector whose declared size doesn't match its buffer's
-     * length. Like `_create`'s `as this` cast, this assumes Vector is
-     * never itself subclassed.
+     * length. It goes through the (internal) constructor overload rather than
+     * `Object.create`, so that every vector has the same hidden class and the
+     * hot paths that mix them stay monomorphic. Like `_create`'s `as this`
+     * cast, this assumes Vector is never itself subclassed.
      * @param data The buffer to wrap directly. Not copied.
      * @returns A new Vector wrapping `data`.
      *
-     * @example
-     * ```ts
-     * import { Vector } from 'numerics-js/linalg';
-     *
-     * const buf = new Float64Array([1, 2, 3]);
-     * const v = Vector.wrapUnchecked(buf);
-     * buf[0] = 10;
-     * console.log(v.toString());
-     * console.log(v.size);
-     * console.log(v.data === buf);
-     * ```
-     *
-     * Output:
-     * ```text
-     * Vector(10, 2, 3)
-     * 3
-     * true
-     * ```
+     * @internal
      */
     static wrapUnchecked(data) {
-        const v = Object.create(Vector.prototype);
-        v.data = data;
-        return v;
+        return new Vector(null, data);
     }
     /**
      * Constructs a new Vector wrapping the given buffer directly.
@@ -87,6 +147,9 @@ export class Vector extends ArrayND {
      */
     _create(data) {
         return Vector.wrapUnchecked(data);
+    }
+    _className() {
+        return 'Vector';
     }
     /**
      * Throws if `i` is not a valid 0-based component index.
@@ -97,13 +160,14 @@ export class Vector extends ArrayND {
      */
     _checkIndex(i, caller) {
         if (!Number.isInteger(i) || i < 0 || i >= this.size) {
-            throw new RangeError(`Vector.${caller}: index ${i} out of bounds for dimension ${this.size}`);
+            throw new RangeError(`Vector.${caller}: index ${i} out of bounds for dimension ${this.size}.`);
         }
     }
     /**
      * Gets a component by its 0-based index.
      * @param i Component index (0-based).
      * @returns The component value.
+     * @throws {RangeError} If `i` is not an integer in `[0, size)` (this includes `NaN` and `Infinity`).
      *
      * @example
      * ```ts
@@ -185,7 +249,7 @@ export class Vector extends ArrayND {
      * ```
      */
     slice(start, end) {
-        return new Vector(this.data.slice(start, end));
+        return Vector.wrapUnchecked(this.data.slice(start, end));
     }
     /**
      * Repeats each component `repeats` times in place, like
@@ -272,7 +336,16 @@ export class Vector extends ArrayND {
     /**
      * Returns a unit-length version of this vector (same direction, length 1).
      * If this vector has zero length, returns a zero vector instead of
-     * dividing by zero.
+     * dividing by zero. The result does not overflow or underflow for finite
+     * components of any magnitude.
+     *
+     * **Infinite components.** The direction of a vector with an infinite
+     * component is the limit as that component grows, as it already is for a
+     * finite one that is huge (`[1e300, 1]` normalizes to `(1, 1e-300)`): each
+     * infinite component counts as `±1` and every finite one as `0`, so
+     * `[Infinity, 1]` gives `(1, 0)` and `[Infinity, -Infinity]` gives
+     * `(0.7071067811865476, -0.7071067811865476)`. A `NaN` component still wins:
+     * the result is then all `NaN`.
      * @returns The normalized vector, or a zero vector if this vector is zero.
      *
      * @example
@@ -282,17 +355,101 @@ export class Vector extends ArrayND {
      * const v = Vector.from([3, 4]);
      * console.log(v.normalize().toString());
      * console.log(Vector.zero(2).normalize().toString());
+     * console.log(Vector.from([Infinity, 1]).normalize().toString());
      * ```
      *
      * Output:
      * ```text
      * Vector(0.6000000000000001, 0.8)
      * Vector(0, 0)
+     * Vector(1, 0)
      * ```
      */
     normalize() {
         const m = this.norm();
-        return m === 0 ? new Vector(this.size) : this.mult(1 / m);
+        if (m === 0)
+            return new Vector(this.size);
+        if (m === Infinity) {
+            // The norm overflowed although the components may be finite: rescale first.
+            const mx = this.normInf();
+            if (mx < Infinity)
+                return this.div(mx).normalize();
+            // An infinite component: the direction is the limit as it grows, in which the infinite
+            // components share the unit length equally and the finite ones vanish.
+            const res = new Vector(this.size);
+            let infinite = 0;
+            for (let i = 0; i < this.size; i++) {
+                const x = this.data[i];
+                if (Number.isNaN(x)) {
+                    res.data.fill(NaN);
+                    return res;
+                }
+                if (x === Infinity || x === -Infinity) {
+                    res.data[i] = Math.sign(x);
+                    infinite++;
+                }
+            }
+            // sqrt(1 / n) rather than 1 / sqrt(n): exact for the common n = 2 (Math.SQRT1_2).
+            return res.mult(Math.sqrt(1 / infinite));
+        }
+        const inv = 1 / m;
+        // `1 / m` overflows for a subnormal norm and is subnormal (inexact, or 0 for an
+        // overflowed norm) for a huge one; dividing is then the only accurate way.
+        return inv >= MIN_NORMAL && inv < Infinity ? this.mult(inv) : this.div(m);
+    }
+    /**
+     * Computes the 1-norm: the sum of the absolute values of the components,
+     * `sum_i |v[i]|`. It is the vector counterpart of `Matrix.norm1()`.
+     * @returns The 1-norm, or `0` for an empty or all-zero vector. `NaN` if any
+     * component is NaN.
+     *
+     * @example
+     * ```ts
+     * import { Vector } from 'numerics-js/linalg';
+     *
+     * console.log(Vector.from([1, -5, 3]).norm1());
+     * ```
+     *
+     * Output:
+     * ```text
+     * 9
+     * ```
+     */
+    norm1() {
+        let sum = 0;
+        for (let i = 0; i < this.data.length; i++)
+            sum += Math.abs(this.data[i]);
+        return sum;
+    }
+    /**
+     * Computes the infinity norm: the largest absolute value among the
+     * components, `max_i |v[i]|`. It is the vector counterpart of
+     * `Matrix.normInf()`, which is the norm that this one induces on matrices.
+     * @returns The largest absolute component, or `0` for an empty or all-zero
+     * vector. `NaN` if any component is NaN.
+     *
+     * @example
+     * ```ts
+     * import { Vector } from 'numerics-js/linalg';
+     *
+     * console.log(Vector.from([1, -5, 3]).normInf());
+     * ```
+     *
+     * Output:
+     * ```text
+     * 5
+     * ```
+     */
+    normInf() {
+        let m = 0;
+        for (let i = 0; i < this.data.length; i++) {
+            const v = Math.abs(this.data[i]);
+            if (v > m)
+                m = v;
+            else if (Number.isNaN(v))
+                return NaN;
+        }
+        return m;
     }
     /**
      * Computes the outer product of this vector and another: a new
@@ -305,6 +462,7 @@ export class Vector extends ArrayND {
      * @returns A new `this.size x v.size` matrix.
      * @throws {RangeError} If this vector or `v` is empty (`size === 0`)
      * — same restriction `Matrix` places on its own dimensions.
+     * @throws {TypeError} If `v` is not a `Vector`.
      *
      * @example
      * ```ts
@@ -321,17 +479,21 @@ export class Vector extends ArrayND {
      * ```
      */
     outer(v) {
+        if (!(v instanceof Vector)) {
+            throw new TypeError(`Vector.outer: expected a Vector, got ${typeName(v)}.`);
+        }
         const n = v.size;
+        if (this.size === 0 || n === 0) {
+            throw new RangeError(`Vector.outer: vectors must not be empty, got sizes ${this.size} and ${n}.`);
+        }
         const data = new Float64Array(this.size * n);
         for (let i = 0; i < this.size; i++) {
             const ui = this.data[i];
-            if (ui === 0)
-                continue;
             const offset = i * n;
             for (let j = 0; j < n; j++)
                 data[offset + j] = ui * v.data[j];
         }
-        return new Matrix(this.size, n, data);
+        return Matrix.wrapUnchecked(this.size, n, data);
     }
     /**
      * Computes the sum of this vector's components.
@@ -494,7 +656,7 @@ export class Vector extends ArrayND {
      */
     argmin() {
         if (this.size === 0)
-            throw new RangeError('Vector.argmin: cannot compute the argmin of an empty vector');
+            throw new RangeError('Vector.argmin: cannot compute the argmin of an empty vector.');
         return ArrayND._argMinArr(this.data);
     }
     /**
@@ -540,7 +702,7 @@ export class Vector extends ArrayND {
      */
     argmax() {
         if (this.size === 0)
-            throw new RangeError('Vector.argmax: cannot compute the argmax of an empty vector');
+            throw new RangeError('Vector.argmax: cannot compute the argmax of an empty vector.');
         return ArrayND._argMaxArr(this.data);
     }
     /**
@@ -587,6 +749,7 @@ export class Vector extends ArrayND {
     }
     /**
      * Makes Vector iterable, e.g. `const [a, b, c] = someVector;` or `for (const x of v)`.
+     * @returns An iterator over the components, in order.
      *
      * @example
      * ```ts
@@ -615,10 +778,11 @@ export class Vector extends ArrayND {
             this.data[valuesOrIndex] = value;
         }
         else {
-            if (valuesOrIndex.length !== this.size) {
-                throw new RangeError(`Vector.set: expected ${this.size} values, got ${valuesOrIndex.length}`);
+            const src = asArrayLike(valuesOrIndex, 'Vector.set', 'values');
+            if (src.length !== this.size) {
+                throw new RangeError(`Vector.set: expected ${this.size} values, got ${src.length}.`);
             }
-            this.data.set(valuesOrIndex);
+            this.data.set(src);
         }
         return this;
     }
@@ -628,6 +792,8 @@ export class Vector extends ArrayND {
      * @param v The vector to scale and add. Must have the same `size` as this one.
      * @param s The scale factor applied to `v`.
      * @returns `this`, for chaining.
+     * @throws {TypeError} If `v` is not a `Vector`.
+     * @throws {RangeError} If `v.size !== size`.
      *
      * @example
      * ```ts
@@ -635,7 +801,7 @@ export class Vector extends ArrayND {
      *
      * const x = Vector.from([1, 2, 3]);
      * const d = Vector.from([1, 0, -1]);
-     * x.addScaled(d, 0.5);
+     * x.addScaledSelf(d, 0.5);
      * console.log(x.toString());
      * ```
      *
@@ -644,8 +810,8 @@ export class Vector extends ArrayND {
      * Vector(1.5, 2, 2.5)
      * ```
      */
-    addScaled(v, s) {
-        this._checkSameShape(v, 'addScaled');
+    addScaledSelf(v, s) {
+        this._checkSameShape(v, 'addScaledSelf');
         for (let i = 0; i < this.size; i++)
             this.data[i] += v.data[i] * s;
         return this;
@@ -653,9 +819,11 @@ export class Vector extends ArrayND {
     /**
      * Sets this vector to `a - b` in place, without allocating. Useful as a
      * reusable scratch vector inside a loop.
-     * @param a
-     * @param b Must have the same `size` as `a` and as this vector.
+     * @param a The vector to subtract from. Must have the same `size` as this vector.
+     * @param b The vector to subtract. Must have the same `size` as `a` and as this vector.
      * @returns `this`, set to `a - b`.
+     * @throws {TypeError} If `a` or `b` is not a `Vector`.
+     * @throws {RangeError} If `a.size` or `b.size` differs from `size`.
      *
      * @example
      * ```ts
@@ -664,7 +832,7 @@ export class Vector extends ArrayND {
      * const a = Vector.from([5, 7, 9]);
      * const b = Vector.from([1, 2, 3]);
      * const out = Vector.zero(3);
-     * out.subVectors(a, b);
+     * out.setSub(a, b);
      * console.log(out.toString());
      * ```
      *
@@ -673,9 +841,9 @@ export class Vector extends ArrayND {
      * Vector(4, 5, 6)
      * ```
      */
-    subVectors(a, b) {
-        this._checkSameShape(a, 'subVectors');
-        this._checkSameShape(b, 'subVectors');
+    setSub(a, b) {
+        this._checkSameShape(a, 'setSub');
+        this._checkSameShape(b, 'setSub');
         for (let i = 0; i < this.size; i++)
             this.data[i] = a.data[i] - b.data[i];
         return this;
@@ -743,8 +911,12 @@ export class Vector extends ArrayND {
     }
     /**
      * Creates a Vector from an array or typed array.
-     * @param arr Source values.
+     * @param arr Source values, as a `number[]`, read-only array, `Float64Array` or
+     * other array-like. They are copied.
      * @returns A new vector with dimension equal to `arr.length`.
+     * @throws {TypeError} If `arr` is not an array-like. In particular a number is rejected: use `new Vector(n)` or `Vector.zero(n)` for a vector of zeros.
+     * @throws {RangeError} If `arr.length` is not a non-negative integer, or if the vector
+     * is too large to allocate.
      *
      * @example
      * ```ts
@@ -760,13 +932,59 @@ export class Vector extends ArrayND {
      * ```
      */
     static from(arr) {
-        return new Vector(arr);
+        return new Vector(asArrayLike(arr, 'Vector.from', 'arr'));
+    }
+    /**
+     * Normalizes a {@link VectorLike} input to a `Vector`, in the spirit of `numpy.asarray`.
+     * By default, a `Vector` is returned as is (the same instance, no copy), while a `number[]`,
+     * read-only array or `Float64Array` is copied into a new `Vector`. With `copy = true` the
+     * result is always an independent vector, so that changes to it never affect `x` and vice
+     * versa; use this when the data will be stored or modified. Contrast with {@link Vector.from},
+     * which always returns a fresh copy of an array-like. Only the container type
+     * is validated, not the individual elements.
+     * @param x A `Vector`, a plain `number[]` (possibly read-only) or a `Float64Array`.
+     * @param copy Whether to return a copy even if `x` is already a `Vector`. Arrays and typed
+     * arrays are always copied, so they are never copied twice.
+     * @default false
+     * @returns `x` itself if it is a `Vector` and `copy` is `false`, otherwise a new vector with
+     * the same components.
+     * @throws {TypeError} If `x` is not a `Vector`, `number[]` or `Float64Array`.
+     *
+     * @example
+     * ```ts
+     * import { Vector } from 'numerics-js/linalg';
+     *
+     * const v = Vector.from([1, 2, 3]);
+     * console.log(Vector.asVector(v) === v);
+     * console.log(Vector.asVector(v, true) === v);
+     * console.log(Vector.asVector([4, 5, 6]).toString());
+     * ```
+     *
+     * Output:
+     * ```text
+     * true
+     * false
+     * Vector(4, 5, 6)
+     * ```
+     */
+    static asVector(x, copy = false) {
+        if (x instanceof Vector)
+            return copy ? x.copy() : x;
+        if (Array.isArray(x) || x instanceof Float64Array) {
+            const v = new Vector(x.length);
+            v.data.set(x);
+            return v;
+        }
+        throw new TypeError(`Vector.asVector: expected a Vector, number[] or Float64Array, got ${typeName(x)}.`);
     }
     static arange(startOrStop, stop, step = 1) {
         const start = stop === undefined ? 0 : startOrStop;
         const actualStop = stop === undefined ? startOrStop : stop;
+        if (!Number.isFinite(start) || !Number.isFinite(actualStop) || !Number.isFinite(step)) {
+            throw new RangeError(`Vector.arange: start, stop and step must be finite, got ${start}, ${actualStop} and ${step}.`);
+        }
         if (step === 0)
-            throw new RangeError('Vector.arange: step must not be 0');
+            throw new RangeError('Vector.arange: step must not be 0.');
         const n = Math.max(0, Math.ceil((actualStop - start) / step));
         const res = new Vector(n);
         for (let i = 0; i < n; i++)
@@ -798,7 +1016,7 @@ export class Vector extends ArrayND {
      */
     static linspace(start, stop, num = 50, endpoint = true) {
         if (!Number.isInteger(num) || num < 0) {
-            throw new RangeError(`Vector.linspace: num must be a non-negative integer, got ${num}`);
+            throw new RangeError(`Vector.linspace: num must be a non-negative integer, got ${num}.`);
         }
         const res = new Vector(num);
         if (num === 0)
@@ -852,4 +1070,3 @@ export class Vector extends ArrayND {
         return res;
     }
 }
-//# sourceMappingURL=Vector.js.map

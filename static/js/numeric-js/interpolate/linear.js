@@ -1,6 +1,6 @@
 import { Vector } from '../linalg/Vector.js';
 import { Matrix } from '../linalg/Matrix.js';
-import { prepareInterp1D, prepareInterpND, findBracket, integrateConstant, addConstantIntegral } from './common.js';
+import { prepareInterp1D, prepareInterpND, asEvalPointsND, findBracket, integrateConstant, addConstantIntegral } from './common.js';
 /**
  * Interpolates a single scalar value, locating the bracketing interval in
  * `xp` via `findBracket`.
@@ -40,7 +40,7 @@ function interpOne1D(xi, xp, fp, leftVal, rightVal) {
  * @returns The interpolated (or clamped) values, one per component of `x`.
  */
 function interpMany1D(x, xp, fp, leftVal, rightVal) {
-    const xv = x instanceof Vector ? x : Vector.from(x);
+    const xv = Vector.asVector(x);
     const res = new Vector(xv.size);
     const xdata = xv.data;
     const rdata = res.data;
@@ -65,7 +65,7 @@ function linearDerivativeOne1D(xi, xp, fp) {
     return h === 0 ? 0 : (fpd[hi] - fpd[lo]) / h;
 }
 function linearDerivativeMany1D(x, xp, fp) {
-    const xv = x instanceof Vector ? x : Vector.from(x);
+    const xv = Vector.asVector(x);
     const res = new Vector(xv.size);
     const xdata = xv.data;
     const rdata = res.data;
@@ -112,10 +112,7 @@ function interpOneND(xi, xp, fp, leftVal, rightVal) {
     return res;
 }
 function interpManyND(x, xp, fp, leftVal, rightVal, caller) {
-    const xv = x instanceof Vector ? x : Vector.from(x);
-    if (xv.size === 0) {
-        throw new RangeError(`${caller}: cannot evaluate at zero points; Matrix cannot represent a result with 0 rows`);
-    }
+    const xv = asEvalPointsND(x, caller);
     const m = fp.cols;
     const res = new Matrix(xv.size, m);
     for (let i = 0; i < xv.size; i++) {
@@ -145,10 +142,7 @@ function linearDerivativeOneND(xi, xp, fp) {
     return res;
 }
 function linearDerivativeManyND(x, xp, fp, caller) {
-    const xv = x instanceof Vector ? x : Vector.from(x);
-    if (xv.size === 0) {
-        throw new RangeError(`${caller}: cannot evaluate at zero points; Matrix cannot represent a result with 0 rows`);
-    }
+    const xv = asEvalPointsND(x, caller);
     const m = fp.cols;
     const res = new Matrix(xv.size, m);
     for (let i = 0; i < xv.size; i++) {
@@ -195,20 +189,22 @@ export class LinearInterpolator1D {
     leftVal;
     rightVal;
     /**
-     * @param xp The `x`-coordinates of the data points. Must be
-     * monotonically increasing (duplicates allowed), finite, and non-empty.
-     * @param fp The `y`-coordinates of the data points. Must have the same
-     * length as `xp`.
+     * @param xp The `x`-coordinates of the data points: a `Vector`, a plain `number[]` or a
+     * `Float64Array`. Must be monotonically increasing (duplicates allowed), finite, and non-empty.
+     * The data is copied, so later changes to the input do not affect the interpolator.
+     * @param fp The `y`-coordinates of the data points: a `Vector`, a plain `number[]` or a
+     * `Float64Array`, with the same length as `xp`. Copied like `xp`.
      * @param options Optional settings; see {@link Interp1DOptions}. Validation
      * (matching lengths, non-empty, and, unless `options.checkSorted` is
      * `false`, sorted) happens once, here in the constructor.
+     * @throws {TypeError} If `xp` or `fp` is not a `VectorLike`.
      * @throws {RangeError} If `xp` is empty, if `xp` and `fp` have different
      * lengths, if `xp` contains non-finite values, or (when
      * `options.checkSorted` is `true`) if `xp` is not monotonically increasing.
      */
     constructor(xp, fp, options = {}) {
         const { left, right, checkSorted = true } = options;
-        const p = prepareInterp1D(xp, fp, left, right, checkSorted, 'LinearInterpolator1D');
+        const p = prepareInterp1D(xp, fp, left, right, checkSorted, 'LinearInterpolator1D', true);
         this.xp = p.xp;
         this.fp = p.fp;
         this.leftVal = p.leftVal;
@@ -242,7 +238,7 @@ export class LinearInterpolator1D {
      */
     integrate(a, b) {
         if (Number.isNaN(a) || Number.isNaN(b)) {
-            throw new RangeError('LinearInterpolator1D.integrate: bounds must not be NaN');
+            throw new RangeError('LinearInterpolator1D.integrate: bounds must not be NaN.');
         }
         if (a === b)
             return 0;
@@ -326,20 +322,22 @@ export class LinearInterpolatorND {
     rightVal;
     /**
      * @param xp The `x`-coordinates of the data points, shared by every
-     * output component. Must be monotonically increasing (duplicates
-     * allowed), finite, and non-empty.
+     * output component: a `Vector`, a plain `number[]` or a `Float64Array`. Must be monotonically
+     * increasing (duplicates allowed), finite, and non-empty. Copied, like any `Vector`
+     * `options.left`/`options.right`, so later changes to the inputs do not affect the interpolator.
      * @param fp The vector-valued data points: row `i` is the value at
-     * `xp[i]`. Must have `fp.rows === xp.length`.
+     * `xp[i]`. Must have `fp.rows === xp.length`. Copied, like `xp`.
      * @param options Optional settings; see {@link InterpNDOptions}.
+     * @throws {TypeError} If `xp` (or an explicit `options.left`/`options.right`) is not a `VectorLike`.
      * @throws {RangeError} If `xp` is empty, if `xp.length !== fp.rows`,
-     * if an explicit `options.left` or `options.right` array/`Vector` does
+     * if an explicit `options.left` or `options.right` `VectorLike` does
      * not have length `fp.cols`, if `xp` contains non-finite values, or
      * (when `options.checkSorted` is `true`) if `xp` is not monotonically
      * increasing.
      */
     constructor(xp, fp, options = {}) {
         const { left, right, checkSorted = true } = options;
-        const p = prepareInterpND(xp, fp, left, right, checkSorted, 'LinearInterpolatorND');
+        const p = prepareInterpND(xp, fp, left, right, checkSorted, 'LinearInterpolatorND', true);
         this.xp = p.xp;
         this.fp = p.fp;
         this.leftVal = p.leftVal;
@@ -374,7 +372,7 @@ export class LinearInterpolatorND {
      */
     integrate(a, b) {
         if (Number.isNaN(a) || Number.isNaN(b)) {
-            throw new RangeError('LinearInterpolatorND.integrate: bounds must not be NaN');
+            throw new RangeError('LinearInterpolatorND.integrate: bounds must not be NaN.');
         }
         const m = this.dim;
         if (a === b)
@@ -447,4 +445,3 @@ export function interpND(x, xp, fp, options = {}) {
     }
     return interpManyND(x, xpv, fpv, leftVal, rightVal, 'interpND');
 }
-//# sourceMappingURL=interp1.js.map

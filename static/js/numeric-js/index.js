@@ -8,4 +8,3 @@ export * as roots from './roots.js';
 export * as special from './special.js';
 export * as math from './math.js';
 export const version = '0.1.0';
-//# sourceMappingURL=index.js.map

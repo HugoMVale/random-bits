@@ -11,5 +11,8 @@
     "devDependencies": {
         "oxfmt": "^0.73.0",
         "oxlint": "^1.88.0"
+    },
+    "dependencies": {
+        "numerics-js": "0.1.0"
     }
 }

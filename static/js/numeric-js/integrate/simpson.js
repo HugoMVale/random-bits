@@ -1,3 +1,4 @@
+import { Vector } from '../linalg/Vector.js';
 import { trapezoid } from './trapezoid.js';
 /**
  * Integrates a parabola through 3 points, `y0, y1, y2`, spaced `h0` and
@@ -41,24 +42,34 @@ function trailingCorrection(fN2, fN1, fN, hPrev, hLast) {
  * (which need not be uniform). Otherwise, samples are assumed to be
  * spaced `dx` apart.
  *
- * @param y Sample values `y` to integrate. Must have `size >= 0`.
- * @param x Optional sample locations, same `size` as `y`. If omitted,
+ * Each pair of consecutive intervals is integrated with the parabola through its three
+ * samples, which is exact for quadratics (and for cubics if the two intervals are equally
+ * wide). If the number of intervals is odd, the last one is integrated with the correction
+ * of Cartwright (2017) for irregularly spaced data, using the parabola through the last three
+ * samples (exact for quadratics). Decreasing `x`, or a negative `dx`, reverses the sign of the
+ * integral.
+ *
+ * @param y Sample values `y` to integrate: a `Vector`, a plain `number[]` or a `Float64Array`.
+ * May be empty.
+ * @param x Optional sample locations, same forms and same length as `y`. If omitted,
  * uniform spacing of `dx` is assumed.
  * @param dx Spacing between samples, used only when `x` is omitted.
  * Defaults to `1`.
  * @returns The approximate definite integral of `y`. Returns `0` if
- * `y.size` is `0` or `1`. Falls back to the trapezoidal rule if
- * `y.size` is `2`, since Simpson's rule needs at least 3 points.
- * @throws {RangeError} If `x` is provided and `x.size !== y.size`.
+ * `y` has fewer than 2 samples. Falls back to the trapezoidal rule if
+ * `y` has exactly 2 samples, since Simpson's rule needs at least 3 points.
+ * @throws {TypeError} If `y` or `x` is not a `VectorLike`.
+ * @throws {RangeError} If `x` is provided and has a different length than `y` (also when `y`
+ * has fewer than 2 samples), or if `y` has at least 3 samples and `x` contains repeated
+ * consecutive values (or `dx` is zero), since the quadratic fit is then undefined.
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import { simpson } from 'numerics-js/integrate';
  *
  * // Integrate `y = x^2` at non-uniform sample locations.
- * const x = Vector.from([0, 1, 3]);
- * const y = Vector.from([0, 1, 9]);
+ * const x = [0, 1, 3];
+ * const y = [0, 1, 9];
  * const integral = simpson(y, x);
  * console.log(`integral = ${integral}`);
  * ```
@@ -69,30 +80,36 @@ function trailingCorrection(fN2, fN1, fN, hPrev, hLast) {
  * ```
  */
 export function simpson(y, x, dx = 1) {
-    const n = y.size;
+    const yv = Vector.asVector(y);
+    const xv = x === undefined ? undefined : Vector.asVector(x);
+    const n = yv.size;
+    if (xv !== undefined && xv.size !== n) {
+        throw new RangeError(`simpson: x and y must have the same size: ${xv.size} vs ${n}.`);
+    }
     if (n < 2)
         return 0;
-    if (x !== undefined && x.size !== n) {
-        throw new RangeError(`simpson: x and y must have the same size: ${x.size} vs ${n}`);
-    }
     if (n === 2)
-        return trapezoid(y, x, dx);
+        return trapezoid(yv, xv, dx);
+    // Width of the i-th interval, `[x_i, x_{i+1}]`. A zero width (repeated sample location,
+    // or dx = 0) would divide by zero in the quadratic fit, so it is rejected.
+    const width = (i) => {
+        const h = xv !== undefined ? xv.data[i + 1] - xv.data[i] : dx;
+        if (h === 0) {
+            throw new RangeError(xv !== undefined
+                ? `simpson: x must not contain repeated values (x[${i}] === x[${i + 1}]).`
+                : 'simpson: dx must be non-zero.');
+        }
+        return h;
+    };
     const nIntervals = n - 1;
     const nPairs = Math.floor(nIntervals / 2);
     let sum = 0;
     for (let k = 0; k < nPairs; k++) {
         const i0 = 2 * k;
-        const i1 = i0 + 1;
-        const i2 = i0 + 2;
-        const h0 = x !== undefined ? x.data[i1] - x.data[i0] : dx;
-        const h1 = x !== undefined ? x.data[i2] - x.data[i1] : dx;
-        sum += simpsonPair(y.data[i0], y.data[i1], y.data[i2], h0, h1);
+        sum += simpsonPair(yv.data[i0], yv.data[i0 + 1], yv.data[i0 + 2], width(i0), width(i0 + 1));
     }
     if (nIntervals % 2 === 1) {
-        const hPrev = x !== undefined ? x.data[n - 2] - x.data[n - 3] : dx;
-        const hLast = x !== undefined ? x.data[n - 1] - x.data[n - 2] : dx;
-        sum += trailingCorrection(y.data[n - 3], y.data[n - 2], y.data[n - 1], hPrev, hLast);
+        sum += trailingCorrection(yv.data[n - 3], yv.data[n - 2], yv.data[n - 1], width(n - 3), width(n - 2));
     }
     return sum;
 }
-//# sourceMappingURL=simpson.js.map

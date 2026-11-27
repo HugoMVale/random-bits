@@ -1,9 +1,117 @@
+import { clip } from '../math/clip.js';
 import { Matrix } from './Matrix.js';
 import { Vector } from './Vector.js';
+import { rankSvd } from './Matrix.svd.js';
+import { checkNonNegative, checkOptions, checkPositiveInteger, checkRecord, checkVectorOut, scanExtent, scanNonFinite, assertSquare } from './checks.js';
 // -----------------------------------------------------------------
 // Gaussian elimination: shared building block for rank/determinant/
 // inverse/lu.
 // -----------------------------------------------------------------
+/**
+ * The error thrown by `cholesky` for a matrix that is not positive definite, so that callers
+ * which retry with a perturbed matrix (see `makeHessianSpd`) can tell this expected failure apart
+ * from any other one, such as an invalid argument. It is an ordinary `Error` for everybody else,
+ * so it is documented as such.
+ *
+ * @internal
+ */
+export class NotPositiveDefiniteError extends Error {
+}
+/** A new `rows x cols` matrix of `NaN`: the result for a matrix with a `NaN` entry. */
+function nanMatrix(rows, cols) {
+    return new Matrix(rows, cols).fill(NaN);
+}
+// A matrix whose largest entry lies in [ELIMINATION_MIN, ELIMINATION_MAX] is eliminated as it
+// is. Elimination with partial pivoting never grows an entry by more than a factor 2^(n-1), so
+// the upper bound leaves room for n up to ~120 before an intermediate result can overflow,
+// and the lower bound keeps the rounding error of subnormal results (an absolute 2^-1074)
+// negligible compared with the entries. The window is wide, so ordinary matrices never take the
+// scaled path; and since the scale is a power of two, scaling does not even change the bits
+// of the results, except where it prevents an overflow or an underflow.
+const ELIMINATION_MAX = 2 ** 900;
+const ELIMINATION_MIN = 2 ** -900;
+// Bands of the running product of the pivots of `determinant`, see there.
+const PIVOT_HIGH = 2 ** 200;
+const PIVOT_LOW = 2 ** -200;
+const PRODUCT_HIGH = 2 ** 500;
+const PRODUCT_LOW = 2 ** -500;
+/** Smallest positive normal double. */
+const MIN_NORMAL = 2 ** -1022;
+/**
+ * The power of two `σ` by which the entries `data` of a matrix (or a right-hand side) are divided
+ * before Gaussian elimination (or substitution), so that these cannot overflow, nor lose the
+ * entries to underflow. Used by `lu`, `solve`, `inverse`, `determinant`, `rank` (elimination)
+ * and `cond1`.
+ *
+ * `σ` is `1` if the largest entry is in the safe window, so that ordinary matrices are not
+ * touched. Otherwise it is the power of two just below the largest entry (`powerOfTwoScale`,
+ * the same helper as for the Householder norms), unless dividing by it would push the
+ * smallest nonzero entry out of the normal range: entries that span (nearly) the
+ * whole range of doubles cannot be scaled safely, and are used as they are, as before.
+ * @param data The entries. `NaN` is ignored, and an infinite entry disables the scaling.
+ * @param extent The largest absolute entry, if the caller knows it already (`scanExtent`).
+ * @returns `σ`, a power of two (`1` for all zeros).
+ */
+function safeScale(data, extent) {
+    let max = extent ?? 0;
+    if (extent === undefined) {
+        for (let i = 0; i < data.length; i++) {
+            const x = Math.abs(data[i]);
+            if (x > max)
+                max = x;
+        }
+    }
+    if (max === 0 || max === Infinity || (max >= ELIMINATION_MIN && max <= ELIMINATION_MAX)) {
+        return 1;
+    }
+    const sigma = powerOfTwoScale(data, 0, 1, data.length);
+    if (sigma > 1) {
+        let min = Infinity;
+        for (let i = 0; i < data.length; i++) {
+            const x = Math.abs(data[i]);
+            if (x !== 0 && x < min)
+                min = x;
+        }
+        if (min / sigma < MIN_NORMAL)
+            return 1;
+    }
+    return sigma;
+}
+/**
+ * Multiplies `x` by `2^e` without a spurious overflow or underflow of `2^e` itself, and with
+ * at most one rounding (when the result is subnormal), like C's `ldexp`.
+ * @param x The number.
+ * @param e The integer exponent. Clamped to `±3000`, far beyond the range of doubles.
+ * @returns `x * 2^e`.
+ */
+function ldexp(x, e) {
+    let r = x;
+    let k = clip(e, -3000, 3000);
+    while (k > 1000) {
+        r *= 2 ** 1000;
+        k -= 1000;
+    }
+    while (k < -1000) {
+        r *= 2 ** -1000;
+        k += 1000;
+    }
+    return r * 2 ** k;
+}
+/**
+ * A copy of `A` divided by the power of two `sigma` (exactly, barring underflow).
+ * @param A The matrix. Not modified.
+ * @param sigma A power of two, see `safeScale`.
+ * @returns A new matrix `A / sigma`.
+ */
+function scaledCopy(A, sigma) {
+    const m = A.copy();
+    if (sigma !== 1) {
+        const d = m.data;
+        for (let i = 0; i < d.length; i++)
+            d[i] /= sigma;
+    }
+    return m;
+}
 /**
  * Finds the best pivot row for column `col`, searching rows `startRow..m.rows-1`.
  * Used internally by `forwardEliminate` and `inverse` to share the
@@ -27,7 +135,7 @@ function findPivotRow(m, col, startRow, tol) {
     return pivotRow;
 }
 /**
- * Reduces a copy of `A` to row echelon form via Gaussian elimination with
+ * Reduces `m` in place to row echelon form via Gaussian elimination with
  * partial pivoting (forward elimination only, no back-substitution or row
  * scaling). Shared building block for `rank()` and `determinant()`, which
  * both need the same elimination but reduce the result differently — and,
@@ -36,13 +144,14 @@ function findPivotRow(m, col, startRow, tol) {
  * `lu()`), while `rank()` defaults to an auto-scaled nonzero tolerance
  * (see its own docstring), since detecting near-singularity (not just
  * exact singularity) is rank's whole job.
- * @param A The matrix to eliminate. Not mutated (a copy is worked on).
- * @param tol Absolute tolerance below which a candidate pivot is treated as zero.
+ * @param m The working matrix, destroyed by the elimination: pass a copy, scaled by
+ *   `scaledCopy` if need be.
+ * @param tol Absolute tolerance below which a candidate pivot is treated as zero, in the
+ *   units of `m`.
  * @returns `rank` is the number of pivots found; `sign` is `+1`/`-1` tracking the row-swap
- *   parity; `pivots` are the pivot values in the order they were chosen.
+ *   parity; `pivots` are the pivot values (of `m`) in the order they were chosen.
  */
-function forwardEliminate(A, tol = 0) {
-    const m = A.copy();
+function forwardEliminate(m, tol = 0) {
     let rank = 0;
     let sign = 1;
     const pivots = [];
@@ -51,7 +160,7 @@ function forwardEliminate(A, tol = 0) {
         if (pivotRow === -1)
             continue;
         if (pivotRow !== rank) {
-            m.swapRows(rank, pivotRow);
+            m.swapRowsSelf(rank, pivotRow);
             sign = -sign;
         }
         const pivot = m.getUnchecked(rank, col);
@@ -59,41 +168,72 @@ function forwardEliminate(A, tol = 0) {
         for (let i = rank + 1; i < m.rows; i++) {
             const factor = m.getUnchecked(i, col) / pivot;
             if (factor !== 0)
-                m.addScaledRow(i, rank, -factor);
+                m.addScaledRowSelf(i, rank, -factor);
         }
         rank++;
     }
     return { rank, sign, pivots };
 }
 /**
- * The scale factor `c` in `rank()`'s default tolerance,
- * `c * max(rows, cols) * Number.EPSILON * A.normInf()`.
+ * The scale factor `c` in the default `rtol` of `rank()` with `method:
+ * 'elimination'`, `c * max(rows, cols) * Number.EPSILON`.
  */
 const RANK_TOL_SCALE = 10;
 /**
  * Computes the rank of `A` (the number of linearly independent
- * rows/columns), via Gaussian elimination with partial pivoting.
+ * rows/columns), by default from the singular values (`method: 'svd'`),
+ * the approach of `numpy.linalg.matrix_rank`: the rank is the number of
+ * singular values above `max(atol, rtol * s[0])`, with `rtol` defaulting to
+ * `max(rows, cols) * Number.EPSILON`. This is reliable for ill-conditioned
+ * and badly scaled matrices, and it is the same cutoff `lstsq()` and
+ * `pinv()` use, so `rank()` and `lstsq().rank` agree.
  *
- * This is inherently an approximation: elimination-based rank is a
- * fundamentally less numerically robust way to estimate rank than the
- * SVD-based approach production libraries like numpy actually use
- * (`numpy.linalg.matrix_rank`), which this library doesn't implement.
- * Treat this as a reasonable estimate for well-scaled matrices, not as a
- * numpy-equivalent result for pathological or ill-conditioned ones.
+ * `method: 'elimination'` selects the cheaper, older estimate: Gaussian
+ * elimination with partial pivoting, which counts the pivots above
+ * `max(atol, rtol * A.normInf())`, with `rtol` defaulting to `c * max(rows,
+ * cols) * Number.EPSILON`, `c = 10` — a scale-relative formula of the same
+ * shape as numpy's, with the infinity norm standing in for the largest
+ * singular value. Elimination is inherently an approximation, not
+ * rank-revealing, and its default is ten times more tolerant than the SVD
+ * one: use it for well-scaled matrices when the cost of an SVD matters.
+ *
+ * Passing a plain number `atol` is shorthand for `{ atol, rtol: 0 }`
+ * with the SVD method: an absolute threshold on the singular values, as in
+ * `numpy.linalg.matrix_rank(A, tol)`. `0` counts every nonzero singular
+ * value.
  * @param A The matrix to inspect.
- * @param tol Absolute tolerance below which a pivot is treated as zero. If
- * omitted, defaults to `c * max(rows, cols) * Number.EPSILON *
- * A.normInf()` with `c = 10` — the same shape of scale-relative formula
- * numpy's SVD-based `matrix_rank` uses (`S.max() * max(M, N) * eps`),
- * substituting this matrix's infinity norm for numpy's largest singular
- * value, since this library doesn't have singular values available
- * without SVD. Pass `0` explicitly for exact-zero-only pivot rejection,
- * matching `lu()`/`determinant()`'s convention.
+ * @param options Either an absolute tolerance on the singular values, or
+ * `{ method, atol, rtol }`, see {@link RankOptions}.
  * @returns The rank, between `0` and `min(rows, cols)`.
+ * @throws {RangeError} If `atol` or `rtol` is negative or `NaN`, if `method`
+ * is unknown, or if `A` has an infinite entry.
+ * @throws {Error} For the SVD method, if the QR iteration fails to converge,
+ * which is not expected for finite input.
+ * @throws {TypeError} If `options` is neither a number nor an object, or
+ *   `atol` or `rtol` is not a number.
  */
-export function rank(A, tol) {
-    const effectiveTol = tol ?? RANK_TOL_SCALE * Math.max(A.rows, A.cols) * Number.EPSILON * A.normInf();
-    return forwardEliminate(A, effectiveTol).rank;
+export function rank(A, options) {
+    if (typeof options !== 'number')
+        checkOptions(options, 'rank');
+    const opts = typeof options === 'number' ? { atol: options, rtol: 0 } : (options ?? {});
+    const method = opts.method ?? 'svd';
+    if (method === 'svd')
+        return rankSvd(A, opts);
+    if (method !== 'elimination') {
+        throw new RangeError(`Matrix.rank: unknown method '${String(method)}'.`);
+    }
+    const atol = opts.atol ?? 0;
+    const rtol = opts.rtol ?? RANK_TOL_SCALE * Math.max(A.rows, A.cols) * Number.EPSILON;
+    checkNonNegative(atol, 'atol', 'rank');
+    checkNonNegative(rtol, 'rtol', 'rank');
+    const extent = scanExtent(A, 'rank');
+    if (Number.isNaN(extent))
+        return NaN;
+    // Eliminate (and measure) the matrix in its safe range, so that neither the pivots nor
+    // `normInf` can overflow.
+    const sigma = safeScale(A.data, extent);
+    const m = scaledCopy(A, sigma);
+    return forwardEliminate(m, Math.max(atol / sigma, rtol * m.normInf())).rank;
 }
 /**
  * Computes the determinant of `A`, via Gaussian elimination with partial
@@ -103,54 +243,99 @@ export function rank(A, tol) {
  * kind of LU factorization). A near-singular matrix will generally return
  * a small-but-nonzero float here, not `0` — if you need near-singularity
  * detection, use `rank()` instead, which is built for exactly that.
+ *
+ * The result is not affected by the scale of the matrix: the elimination runs on the
+ * matrix scaled into a safe range, and the product of the pivots is accumulated as a
+ * mantissa and a binary exponent. So the determinant is exact to rounding whenever it is
+ * representable, even if the matrix has entries near `1e308` or `1e-308`, or if the
+ * partial products of the pivots would overflow or underflow. It overflows to `±Infinity`
+ * (and underflows to `±0`) only if the true determinant does, which is not rare: the
+ * determinant of a `3x3` matrix with entries of order `1e200` is out of range.
  * @param A The matrix to compute the determinant of. Must be square.
  * @returns The determinant.
  * @throws {RangeError} If `A` is not square.
+ * @throws {RangeError} If `A` has an infinite entry.
  */
 export function determinant(A) {
-    if (A.rows !== A.cols)
-        throw new RangeError(`Matrix determinant requires a square matrix, got ${A.rows}x${A.cols}`);
-    const { rank: r, sign, pivots } = forwardEliminate(A, 0);
-    if (r < A.rows)
+    assertSquare(A, 'determinant');
+    const extent = scanExtent(A, 'determinant');
+    if (Number.isNaN(extent))
+        return NaN;
+    const n = A.rows;
+    const sigma = safeScale(A.data, extent);
+    const { rank: r, sign, pivots } = forwardEliminate(scaledCopy(A, sigma), 0);
+    if (r < n)
         return 0;
-    let det = sign;
-    for (const p of pivots)
-        det *= p;
-    return det;
+    // det(A) = sigma^n * sign * product(pivots). The product is accumulated as `prod * 2^exp`, with
+    // `prod` renormalized only when a pivot, or the running product, leaves a wide safe band: for
+    // ordinary matrices it is the plain product, in the same order as always. After the check
+    // `|prod| in [2^-500, 2^500]` and `|p| in [2^-200, 2^200]`, so `prod * p` cannot overflow or
+    // underflow; the renormalizations are exact (powers of two).
+    let prod = sign;
+    let exp = sigma === 1 ? 0 : n * Math.round(Math.log2(sigma));
+    for (let k = 0; k < pivots.length; k++) {
+        let p = pivots[k];
+        const ap = Math.abs(p);
+        if (ap > PIVOT_HIGH || ap < PIVOT_LOW) {
+            const e = Math.floor(Math.log2(ap));
+            p /= 2 ** e;
+            exp += e;
+        }
+        prod *= p;
+        const a = Math.abs(prod);
+        if (a > PRODUCT_HIGH || a < PRODUCT_LOW) {
+            const e = Math.floor(Math.log2(a));
+            prod /= 2 ** e;
+            exp += e;
+        }
+    }
+    return exp === 0 ? prod : ldexp(prod, exp);
 }
 /**
- * Computes the inverse of `A`, via Gauss-Jordan elimination with partial
- * pivoting.
- * @param A The matrix to invert. Must be square.
- * @returns A new matrix `M` such that `A.matmul(M)` is (up to
- *   floating-point error) the identity matrix.
- * @throws {RangeError} If `A` is not square.
- * @throws {Error} If `A` is singular (not invertible).
+ * Gauss-Jordan inversion of `A / sigma`, with partial pivoting.
+ * @param A A finite square matrix. Not modified.
+ * @param sigma The power of two `A` is divided by, see `safeScale`.
+ * @returns The inverse of `A / sigma`, that is `sigma` times the inverse of `A`; `null` if `A`
+ * is singular.
  */
-export function inverse(A) {
-    if (A.rows !== A.cols)
-        throw new RangeError(`Matrix inverse requires a square matrix, got ${A.rows}x${A.cols}`);
+function invertScaled(A, sigma) {
     const n = A.rows;
     // Augment [A | I] and row-reduce the left half to I; the right half
     // then becomes A^-1.
     const aug = new Matrix(n, 2 * n);
     for (let i = 0; i < n; i++) {
         aug.data.set(A.data.subarray(A.flatIndex(i, 0), A.flatIndex(i, 0) + n), aug.flatIndex(i, 0));
+        if (sigma !== 1) {
+            const offset = aug.flatIndex(i, 0);
+            for (let j = 0; j < n; j++)
+                aug.data[offset + j] /= sigma;
+        }
         aug.setUnchecked(i, n + i, 1);
     }
     for (let col = 0; col < n; col++) {
         const pivotRow = findPivotRow(aug, col, col, 0);
         if (pivotRow === -1)
-            throw new Error('Matrix inverse: matrix is singular');
+            return null;
         if (pivotRow !== col)
-            aug.swapRows(col, pivotRow);
-        aug.scaleRow(col, 1 / aug.getUnchecked(col, col));
+            aug.swapRowsSelf(col, pivotRow);
+        const pivot = aug.getUnchecked(col, col);
+        const reciprocal = 1 / pivot;
+        if (Number.isFinite(reciprocal)) {
+            aug.scaleRowSelf(col, reciprocal);
+        }
+        else {
+            // A subnormal pivot: its reciprocal overflows, and multiplying by it would turn the
+            // zeros of the row into NaN. Divide instead.
+            const offset = aug.flatIndex(col, 0);
+            for (let j = 0; j < 2 * n; j++)
+                aug.data[offset + j] /= pivot;
+        }
         for (let i = 0; i < n; i++) {
             if (i === col)
                 continue;
             const factor = aug.getUnchecked(i, col);
             if (factor !== 0)
-                aug.addScaledRow(i, col, -factor);
+                aug.addScaledRowSelf(i, col, -factor);
         }
     }
     const res = new Matrix(n, n);
@@ -160,9 +345,39 @@ export function inverse(A) {
     return res;
 }
 /**
+ * Computes the inverse of `A`, via Gauss-Jordan elimination with partial
+ * pivoting. The elimination runs on the matrix scaled into a safe range, so
+ * it works for entries near `1e308` or `1e-308`; an entry of the inverse
+ * that is out of range is `±Infinity` (or `±0`).
+ * @param A The matrix to invert. Must be square.
+ * @returns A new matrix `M` such that `A.matmul(M)` is (up to
+ *   floating-point error) the identity matrix.
+ * @throws {RangeError} If `A` is not square.
+ * @throws {Error} If `A` is singular (not invertible).
+ * @throws {RangeError} If `A` has an infinite entry.
+ */
+export function inverse(A) {
+    assertSquare(A, 'inverse');
+    const n = A.rows;
+    const extent = scanExtent(A, 'inverse');
+    if (Number.isNaN(extent))
+        return nanMatrix(n, n);
+    const sigma = safeScale(A.data, extent);
+    const res = invertScaled(A, sigma);
+    if (res === null)
+        throw new Error('Matrix.inverse: matrix is singular.');
+    // inverse(A) = inverse(A / sigma) / sigma
+    if (sigma !== 1) {
+        const d = res.data;
+        for (let i = 0; i < d.length; i++)
+            d[i] /= sigma;
+    }
+    return res;
+}
+/**
  * Computes a partial-pivoted LU factorization of `A`, such that `P * A =
  * L * U` for the row permutation `P` implied by `perm`. Factoring once
- * and reusing the result via `luSolve` (or `solveLower`/`solveUpper`) is
+ * and reusing the result via `solveLU` (or `solveLower`/`solveUpper`) is
  * much cheaper than calling `solve()` repeatedly against the same matrix
  * with different right-hand sides (e.g. inside a Newton solver that
  * reuses a Jacobian across corrector steps).
@@ -175,6 +390,15 @@ export function inverse(A) {
  * in reference implementations; if you need that kind of near-singularity
  * detection, use `rank()`, which does expose a tolerance for exactly this
  * purpose.
+ *
+ * The elimination is safe for any finite matrix: if the largest entry is
+ * close to the limits of the double range (beyond about `1e±270`), the
+ * matrix is scaled by a power of two before the elimination and `U` is
+ * scaled back after it, so a matrix with entries near `1e308` or `1e-308` is
+ * not reported singular. The factors are then exact, except that an entry
+ * of `U` that is out of range (it can exceed the largest entry of `A` by the
+ * growth of the elimination) is `±Infinity`; `solve()` is not affected by
+ * that, since it works on the scaled factors.
  *
  * Repeated factorizations of same-sized matrices (e.g. one per step of
  * an implicit ODE solver) can avoid all allocation by passing the
@@ -195,11 +419,32 @@ export function inverse(A) {
  * size of `A`, or if `A` is `out.L`.
  * @throws {Error} If `A` is singular (some column's largest available
  * pivot is exactly `0`).
+ * @throws {RangeError} If `A` has an infinite entry.
+ * @throws {TypeError} If `out` is given but is not an `LUDecomposition`.
  */
 export function lu(A, out) {
-    if (A.rows !== A.cols)
-        throw new RangeError(`Matrix lu requires a square matrix, got ${A.rows}x${A.cols}`);
+    const result = prepareLU(A, out, 'lu');
+    const sigma = factorLU(A, result, 'lu');
+    // `factorLU` leaves the factors of `A / sigma`: P * A = L * (sigma * U').
+    if (sigma !== 1) {
+        const u = result.U.data;
+        for (let i = 0; i < u.length; i++)
+            u[i] *= sigma;
+    }
+    return result;
+}
+const LU_LABEL = 'an LUDecomposition { L, U, perm, sign }';
+const QR_LABEL = 'a QRDecomposition { Q, R }';
+const QR_PIVOT_LABEL = 'a QRPivotDecomposition { QR, tau, perm }';
+/**
+ * Validates the arguments of `lu()` and `solve()` and returns the storage for the
+ * factorization: `out`, or a new one. `who` names the public method in error messages.
+ */
+function prepareLU(A, out, who) {
+    assertSquare(A, who);
     const n = A.rows;
+    if (out !== undefined)
+        checkRecord(out, { matrices: ['L', 'U'], arrays: ['perm'] }, who, 'out', LU_LABEL);
     const result = out ?? {
         L: new Matrix(n, n),
         U: new Matrix(n, n),
@@ -208,14 +453,45 @@ export function lu(A, out) {
     };
     const { L, U, perm } = result;
     if (L.rows !== n || L.cols !== n || U.rows !== n || U.cols !== n || perm.length !== n) {
-        throw new RangeError(`Matrix lu: out must hold ${n}x${n} L and U factors and a permutation of length ${n}`);
+        throw new RangeError(`Matrix.${who}: out must hold ${n}x${n} L and U factors and a permutation of length ${n}.`);
     }
     if (A === L)
-        throw new RangeError('Matrix lu: A must not be out.L');
+        throw new RangeError(`Matrix.${who}: A must not be out.L.`);
+    return result;
+}
+/**
+ * Factors `A` into `result`, which `prepareLU` has validated: partial-pivoted LU, in
+ * the style of `dgetrf`. The matrix is divided by the power of two `sigma` first if its
+ * entries are close to the limits of the double range (see `safeScale`), so
+ * that the elimination can neither overflow nor underflow. Since the scale is a power of two,
+ * the multipliers in `L` are exactly those of `A`, while `U` holds the factor of
+ * `A / sigma`, that is `U / sigma`.
+ * @param A The matrix to factor, which may be `result.U`.
+ * @param result The storage from `prepareLU`.
+ * @param who Name of the public method, for the error messages.
+ * @returns `sigma`, `1` for ordinary matrices: `U` of the result must be multiplied by it to
+ *   get the factor of `A`, and a right-hand side divided by it to be solved against `U`.
+ */
+function factorLU(A, result, who) {
+    const { L, U, perm } = result;
+    const n = A.rows;
     const u = U.data;
     const l = L.data;
+    const extent = scanExtent(A, who);
+    if (Number.isNaN(extent)) {
+        u.fill(NaN);
+        l.fill(NaN);
+        for (let i = 0; i < n; i++)
+            perm[i] = i;
+        result.sign = 1;
+        return 1;
+    }
+    const sigma = safeScale(A.data, extent);
     if (A !== U)
         u.set(A.data);
+    if (sigma !== 1)
+        for (let i = 0; i < u.length; i++)
+            u[i] /= sigma;
     l.fill(0);
     for (let i = 0; i < n; i++) {
         l[i * n + i] = 1;
@@ -233,7 +509,7 @@ export function lu(A, out) {
             }
         }
         if (pivotRow === -1)
-            throw new Error('Matrix lu: matrix is singular');
+            throw new Error(`Matrix.${who}: matrix is singular.`);
         if (pivotRow !== col) {
             const colOffset = col * n;
             const pivotOffset = pivotRow * n;
@@ -269,7 +545,7 @@ export function lu(A, out) {
         }
     }
     result.sign = sign;
-    return result;
+    return sigma;
 }
 /**
  * Solves `A * x = b` for `x`, treating `A` as lower triangular: only
@@ -289,12 +565,17 @@ export function lu(A, out) {
  * @throws {Error} If `unitDiagonal` is `false` and a zero diagonal entry is encountered.
  */
 export function solveLower(A, b, unitDiagonal = false, out) {
-    if (A.rows !== A.cols)
-        throw new RangeError(`Matrix solveLower requires a square matrix, got ${A.rows}x${A.cols}`);
+    return substituteLower(A, b, unitDiagonal, out, 'solveLower');
+}
+/** Implementation of `solveLower()`, shared with `solveLU()` and `solveCholesky()`; `who` names the public method in errors. */
+function substituteLower(A, b, unitDiagonal, out, who) {
+    assertSquare(A, who);
     if (b.size !== A.rows)
-        throw new RangeError(`Matrix solveLower shape mismatch: ${A.rows}x${A.cols} vs vec(${b.size})`);
+        throw new RangeError(`Matrix.${who}: shape mismatch: ${A.rows}x${A.cols} vs vector of size ${b.size}.`);
+    if (out !== undefined)
+        checkVectorOut(out, `Matrix.${who}`);
     if (out !== undefined && out.size !== A.rows)
-        throw new RangeError(`Matrix solveLower out has size ${out.size}, expected ${A.rows}`);
+        throw new RangeError(`Matrix.${who}: out has size ${out.size}, expected ${A.rows}.`);
     const n = A.rows;
     // Row i reads only x[0..i-1], which are already final, and b[i] before
     // writing x[i]: so `x` may alias `b`.
@@ -310,7 +591,7 @@ export function solveLower(A, b, unitDiagonal = false, out) {
         else {
             const d = A.data[offset + i];
             if (d === 0)
-                throw new Error('Matrix solveLower: zero diagonal entry, matrix is singular');
+                throw new Error(`Matrix.${who}: zero diagonal entry, matrix is singular.`);
             x.data[i] = s / d;
         }
     }
@@ -332,12 +613,17 @@ export function solveLower(A, b, unitDiagonal = false, out) {
  * @throws {Error} If a zero diagonal entry is encountered.
  */
 export function solveUpper(A, b, out) {
-    if (A.rows !== A.cols)
-        throw new RangeError(`Matrix solveUpper requires a square matrix, got ${A.rows}x${A.cols}`);
+    return substituteUpper(A, b, out, 'solveUpper');
+}
+/** Implementation of `solveUpper()`, shared with `solveLU()` and `solveCholesky()`; `who` names the public method in errors. */
+function substituteUpper(A, b, out, who) {
+    assertSquare(A, who);
     if (b.size !== A.rows)
-        throw new RangeError(`Matrix solveUpper shape mismatch: ${A.rows}x${A.cols} vs vec(${b.size})`);
+        throw new RangeError(`Matrix.${who}: shape mismatch: ${A.rows}x${A.cols} vs vector of size ${b.size}.`);
+    if (out !== undefined)
+        checkVectorOut(out, `Matrix.${who}`);
     if (out !== undefined && out.size !== A.rows)
-        throw new RangeError(`Matrix solveUpper out has size ${out.size}, expected ${A.rows}`);
+        throw new RangeError(`Matrix.${who}: out has size ${out.size}, expected ${A.rows}.`);
     const n = A.rows;
     // Row i reads only x[i+1..n-1], which are already final, and b[i] before
     // writing x[i]: so `x` may alias `b`.
@@ -349,7 +635,7 @@ export function solveUpper(A, b, out) {
             s -= A.data[offset + j] * x.data[j];
         const d = A.data[offset + i];
         if (d === 0)
-            throw new Error('Matrix solveUpper: zero diagonal entry, matrix is singular');
+            throw new Error(`Matrix.${who}: zero diagonal entry, matrix is singular.`);
         x.data[i] = s / d;
     }
     return x;
@@ -372,30 +658,34 @@ export function solveUpper(A, b, out) {
  * @throws {RangeError} If `b` or `out` does not match the size of the
  * factorization, or if `out` is `b`.
  * @throws {Error} If `U` has a zero diagonal entry.
+ * @throws {TypeError} If `decomposition` is not an `LUDecomposition`.
  */
-export function luSolve(decomposition, b, out) {
+export function solveLU(decomposition, b, out) {
+    checkRecord(decomposition, { matrices: ['L', 'U'], arrays: ['perm'] }, 'solveLU', 'decomposition', LU_LABEL);
     const { L, U, perm } = decomposition;
     const n = L.rows;
     if (L.cols !== n || U.rows !== n || U.cols !== n || perm.length !== n) {
-        throw new RangeError('Matrix luSolve: inconsistent LU factorization shapes');
+        throw new RangeError('Matrix.solveLU: inconsistent LU factorization shapes.');
     }
     if (b.size !== n)
-        throw new RangeError(`Matrix luSolve shape mismatch: ${n}x${n} vs vec(${b.size})`);
+        throw new RangeError(`Matrix.solveLU: shape mismatch: ${n}x${n} vs vector of size ${b.size}.`);
+    if (out !== undefined)
+        checkVectorOut(out, `Matrix.solveLU`);
     if (out !== undefined && out.size !== n)
-        throw new RangeError(`Matrix luSolve out has size ${out.size}, expected ${n}`);
+        throw new RangeError(`Matrix.solveLU: out has size ${out.size}, expected ${n}.`);
     if (out !== undefined && out === b)
-        throw new RangeError('Matrix luSolve: out must not be b');
+        throw new RangeError('Matrix.solveLU: out must not be b.');
     const x = out ?? new Vector(n);
     for (let i = 0; i < n; i++)
         x.data[i] = b.data[perm[i]];
-    solveLower(L, x, true, x);
-    return solveUpper(U, x, x);
+    substituteLower(L, x, true, x, 'solveLU');
+    return substituteUpper(U, x, x, 'solveLU');
 }
 /**
  * Solves the linear system `A * x = b` for `x`, via LU decomposition with
  * partial pivoting (`lu()`) followed by forward and back substitution
- * (`luSolve`). If you need to solve against the same matrix with several
- * right-hand sides, call `lu()` once yourself and reuse `luSolve`
+ * (`solveLU`). If you need to solve against the same matrix with several
+ * right-hand sides, call `lu()` once yourself and reuse `solveLU`
  * instead of calling this repeatedly.
  * @param A The coefficient matrix. Must be square.
  * @param b The right-hand side vector. Must have `b.size === A.rows`.
@@ -403,13 +693,35 @@ export function luSolve(decomposition, b, out) {
  *   floating-point error) equal to `b`.
  * @throws {RangeError} If `A` is not square, or `b.size !== A.rows`.
  * @throws {Error} If `A` is singular (no unique solution).
+ * @throws {RangeError} If `A` has an infinite entry.
  */
 export function solve(A, b) {
-    if (A.rows !== A.cols)
-        throw new RangeError(`Matrix solve requires a square matrix, got ${A.rows}x${A.cols}`);
+    assertSquare(A, 'solve');
     if (b.size !== A.rows)
-        throw new RangeError(`Matrix solve shape mismatch: ${A.rows}x${A.cols} vs vec(${b.size})`);
-    return luSolve(lu(A), b);
+        throw new RangeError(`Matrix.solve: shape mismatch: ${A.rows}x${A.cols} vs vector of size ${b.size}.`);
+    const n = A.rows;
+    // For a matrix with a NaN entry the factorization is all NaN, hence so is the solution.
+    const decomposition = prepareLU(A, undefined, 'solve');
+    // The factors are those of `A / sigma`, solved against `b / tau`: the solution of the
+    // scaled system, `y`, relates to the one wanted by `x = y * tau / sigma`. Applying that
+    // factor last gives `±Infinity` for an `x` that is out of range, rather than `NaN`.
+    const sigma = factorLU(A, decomposition, 'solve');
+    const tau = safeScale(b.data);
+    const { L, U, perm } = decomposition;
+    const x = new Vector(n);
+    for (let i = 0; i < n; i++)
+        x.data[i] = b.data[perm[i]];
+    if (tau !== 1)
+        for (let i = 0; i < n; i++)
+            x.data[i] /= tau;
+    substituteLower(L, x, true, x, 'solve');
+    substituteUpper(U, x, x, 'solve');
+    if (sigma !== 1 || tau !== 1) {
+        const shift = Math.round(Math.log2(tau)) - Math.round(Math.log2(sigma));
+        for (let i = 0; i < n; i++)
+            x.data[i] = ldexp(x.data[i], shift);
+    }
+    return x;
 }
 // -----------------------------------------------------------------
 // Condition number estimation.
@@ -423,16 +735,19 @@ export function solve(A, b) {
  * @param A The matrix to evaluate. Must be square.
  * @returns The 1-norm condition number, or `Infinity` if `A` is (numerically) singular.
  * @throws {RangeError} If `A` is not square.
+ * @throws {RangeError} If `A` has an infinite entry.
  */
 export function cond1(A) {
-    if (A.rows !== A.cols)
-        throw new RangeError(`Matrix cond1 requires a square matrix, got ${A.rows}x${A.cols}`);
-    try {
-        return A.norm1() * A.inverse().norm1();
-    }
-    catch {
-        return Infinity;
-    }
+    assertSquare(A, 'cond1');
+    const extent = scanExtent(A, 'cond1');
+    if (Number.isNaN(extent))
+        return NaN;
+    // The condition number does not depend on the scale: work on the matrix in its safe range,
+    // where the norms cannot overflow either.
+    const sigma = safeScale(A.data, extent);
+    const m = sigma === 1 ? A : scaledCopy(A, sigma);
+    const inv = invertScaled(m, 1);
+    return inv === null ? Infinity : m.norm1() * inv.norm1();
 }
 /**
  * The 1-norm (largest absolute column sum) of `T`, treating it as
@@ -578,8 +893,7 @@ function cond1Triangular(T, lower, unitDiagonal) {
  * @throws {RangeError} If `T` is not square.
  */
 export function cond1Upper(T) {
-    if (T.rows !== T.cols)
-        throw new RangeError(`Matrix cond1Upper requires a square matrix, got ${T.rows}x${T.cols}`);
+    assertSquare(T, 'cond1Upper');
     return cond1Triangular(T, false, false);
 }
 /**
@@ -597,8 +911,7 @@ export function cond1Upper(T) {
  * @throws {RangeError} If `T` is not square.
  */
 export function cond1Lower(T, unitDiagonal = false) {
-    if (T.rows !== T.cols)
-        throw new RangeError(`Matrix cond1Lower requires a square matrix, got ${T.rows}x${T.cols}`);
+    assertSquare(T, 'cond1Lower');
     return cond1Triangular(T, true, unitDiagonal);
 }
 // -----------------------------------------------------------------
@@ -627,11 +940,14 @@ export function cond1Lower(T, unitDiagonal = false) {
  * @throws {RangeError} If `A` is not square.
  * @throws {Error} If `A` is not positive definite (some leading principal
  * minor is not strictly positive).
+ * @throws {RangeError} If the lower triangle of `A`, diagonal included, has
+ *   an infinite entry.
  */
 export function cholesky(A) {
-    if (A.rows !== A.cols)
-        throw new RangeError(`Matrix cholesky requires a square matrix, got ${A.rows}x${A.cols}`);
+    assertSquare(A, 'cholesky');
     const n = A.rows;
+    if (scanNonFinite(A, 'cholesky', true))
+        return nanMatrix(n, n);
     const L = new Matrix(n, n);
     for (let i = 0; i < n; i++) {
         const rowOffsetA = A.flatIndex(i, 0);
@@ -643,7 +959,7 @@ export function cholesky(A) {
                 sum -= L.data[rowOffsetL + k] * L.data[colOffsetL + k];
             if (i === j) {
                 if (sum <= 0)
-                    throw new Error(`Matrix cholesky: matrix is not positive definite (leading minor of order ${i + 1} is not positive)`);
+                    throw new NotPositiveDefiniteError(`Matrix.cholesky: matrix is not positive definite (leading minor of order ${i + 1} is not positive).`);
                 L.data[rowOffsetL + j] = Math.sqrt(sum);
             }
             else {
@@ -669,17 +985,97 @@ export function cholesky(A) {
  * @throws {RangeError} If `L` is not square, or `b.size !== L.rows`.
  * @throws {Error} If `L` has a zero diagonal entry.
  */
-export function choleskySolve(L, b) {
-    if (L.rows !== L.cols)
-        throw new RangeError(`Matrix choleskySolve requires a square matrix, got ${L.rows}x${L.cols}`);
+export function solveCholesky(L, b) {
+    assertSquare(L, 'solveCholesky');
     if (b.size !== L.rows)
-        throw new RangeError(`Matrix choleskySolve shape mismatch: ${L.rows}x${L.cols} vs vec(${b.size})`);
-    const y = solveLower(L, b, false);
-    return solveUpper(L.transpose(), y);
+        throw new RangeError(`Matrix.solveCholesky: shape mismatch: ${L.rows}x${L.cols} vs vector of size ${b.size}.`);
+    const x = substituteLower(L, b, false, undefined, 'solveCholesky');
+    substituteLowerTransposed(L, x, 'solveCholesky');
+    return x;
+}
+/**
+ * Solves `Lᵀ * x = y` in place (`x` replaces `y`) for a lower-triangular `L`, that is back
+ * substitution with the upper-triangular `Lᵀ`, without forming it: the entries of `Lᵀ` are read
+ * down the columns of `L`. The operations, and their order, are those of `substituteUpper` applied
+ * to `L.transpose()`, so the result is bit for bit the same, minus the `n²` temporary.
+ * @param L Square matrix; only its lower triangle is read.
+ * @param x On entry `y`, on exit the solution. `L.rows` entries.
+ * @param who Name of the public method, for the error message.
+ * @throws {Error} If `L` has a zero diagonal entry.
+ */
+function substituteLowerTransposed(L, x, who) {
+    const n = L.rows;
+    const l = L.data;
+    const xd = x.data;
+    for (let i = n - 1; i >= 0; i--) {
+        let s = xd[i];
+        for (let j = i + 1; j < n; j++)
+            s -= l[L.flatIndex(j, i)] * xd[j];
+        const d = l[L.flatIndex(i, i)];
+        if (d === 0)
+            throw new Error(`Matrix.${who}: zero diagonal entry, matrix is singular.`);
+        xd[i] = s / d;
+    }
 }
 // -----------------------------------------------------------------
 // QR factorization and rank-1 updates.
 // -----------------------------------------------------------------
+// A sum of squares in [SUMSQ_MIN, SUMSQ_MAX] is accurate and cannot overflow when
+// a Householder vector built from it (up to twice as long) is squared again.
+// Outside of it, the squares may have underflowed to zero or to subnormals (below)
+// or overflowed to `Infinity` (above), so the norm is recomputed on scaled data.
+// The window is wide, so ordinary matrices never take the scaled path.
+const SUMSQ_MIN = 1e-280;
+// Below this magnitude `1 / x` is no longer guaranteed to be finite (and exact in scale).
+const MIN_NORMAL_RECIPROCAL_GUARD = 2 ** -1000;
+const SUMSQ_MAX = 1e300;
+/**
+ * A power of two close to the largest magnitude among the `count` entries
+ * `data[offset + i * stride]`, to divide them by exactly so that they are of
+ * order one. Used only on the rare scaled path.
+ * @param data The storage.
+ * @param offset Index of the first entry.
+ * @param stride Distance between consecutive entries.
+ * @param count Number of entries.
+ * @returns The scale, or `0` if all entries are zero.
+ */
+function powerOfTwoScale(data, offset, stride, count) {
+    let max = 0;
+    for (let i = 0; i < count; i++) {
+        const x = Math.abs(data[offset + i * stride]);
+        if (x > max)
+            max = x;
+    }
+    return max === 0 ? 0 : Math.pow(2, Math.floor(Math.log2(max)));
+}
+/**
+ * Euclidean norm of the `count` entries `data[offset + i * stride]`, without
+ * spurious overflow or underflow. Plain sum of squares when that is safe (so
+ * ordinary inputs give the same bits as a naive loop), scaled otherwise.
+ * @param data The storage.
+ * @param offset Index of the first entry.
+ * @param stride Distance between consecutive entries.
+ * @param count Number of entries.
+ * @returns The 2-norm.
+ */
+function norm2(data, offset, stride, count) {
+    let sum = 0;
+    for (let i = 0; i < count; i++) {
+        const x = data[offset + i * stride];
+        sum += x * x;
+    }
+    if (sum >= SUMSQ_MIN && sum <= SUMSQ_MAX)
+        return Math.sqrt(sum);
+    const scale = powerOfTwoScale(data, offset, stride, count);
+    if (scale === 0)
+        return 0;
+    sum = 0;
+    for (let i = 0; i < count; i++) {
+        const x = data[offset + i * stride] / scale;
+        sum += x * x;
+    }
+    return scale * Math.sqrt(sum);
+}
 /**
  * Raw Householder QR factorization: `A = Q * R`. Shared implementation
  * used both by the public `qr()` (called on the matrix directly) and
@@ -698,22 +1094,32 @@ function householderQR(A) {
     const v = new Float64Array(m);
     const kMax = Math.min(m - 1, n);
     for (let k = 0; k < kMax; k++) {
-        let normX = 0;
+        // The unit reflector vector does not depend on the scale of the column, so it is built
+        // from a copy of the column that is rescaled to order one if its sum of squares is not safe.
+        let normXSq = 0;
         for (let i = k; i < m; i++) {
             const x = R.getUnchecked(i, k);
-            normX += x * x;
+            v[i] = x;
+            normXSq += x * x;
         }
-        normX = Math.sqrt(normX);
-        if (normX === 0)
-            continue;
-        const x0 = R.getUnchecked(k, k);
+        if (!(normXSq >= SUMSQ_MIN && normXSq <= SUMSQ_MAX)) {
+            // Also taken for an all-zero column (scale 0), and for one whose squares underflowed.
+            const scale = powerOfTwoScale(v, k, 1, m - k);
+            if (scale === 0)
+                continue;
+            normXSq = 0;
+            for (let i = k; i < m; i++) {
+                v[i] /= scale;
+                normXSq += v[i] * v[i];
+            }
+        }
+        const normX = Math.sqrt(normXSq);
+        const x0 = v[k];
         const alpha = x0 >= 0 ? -normX : normX;
+        v[k] = x0 - alpha;
         let vnormSq = 0;
-        for (let i = k; i < m; i++) {
-            const val = i === k ? x0 - alpha : R.getUnchecked(i, k);
-            v[i] = val;
-            vnormSq += val * val;
-        }
+        for (let i = k; i < m; i++)
+            vnormSq += v[i] * v[i];
         if (vnormSq === 0)
             continue;
         const vnorm = Math.sqrt(vnormSq);
@@ -756,8 +1162,11 @@ function householderQR(A) {
  * orthogonal and `R` upper triangular (trapezoidal if `A.rows > A.cols`).
  * @param A The matrix to factor.
  * @returns The `{ Q, R }` factorization.
+ * @throws {RangeError} If `A` has an infinite entry.
  */
 export function qr(A) {
+    if (scanNonFinite(A, 'qr'))
+        return { Q: nanMatrix(A.rows, A.rows), R: nanMatrix(A.rows, A.cols) };
     return householderQR(A);
 }
 // -----------------------------------------------------------------
@@ -790,17 +1199,29 @@ export function qr(A) {
  * @returns The `{ QR, tau, perm }` factorization: `out` if given, otherwise
  * a new object.
  * @throws {RangeError} If `out` does not match the shape of `A`.
+ * @throws {RangeError} If `A` has an infinite entry.
+ * @throws {TypeError} If `out` is given but is not a `QRPivotDecomposition`.
  */
 export function qrPivot(A, out) {
     const m = A.rows;
     const n = A.cols;
     const k = Math.min(m, n);
+    if (out !== undefined) {
+        checkRecord(out, { matrices: ['QR'], vectors: ['tau'], arrays: ['perm'] }, 'qrPivot', 'out', QR_PIVOT_LABEL);
+    }
     const result = out ?? { QR: new Matrix(m, n), tau: new Vector(k), perm: new Array(n) };
     const { QR, tau, perm } = result;
     if (QR.rows !== m || QR.cols !== n || tau.size !== k || perm.length !== n) {
-        throw new RangeError(`Matrix qrPivot: out must hold a ${m}x${n} QR matrix, ${k} tau values and a permutation of length ${n}`);
+        throw new RangeError(`Matrix.qrPivot: out must hold a ${m}x${n} QR matrix, ${k} tau values and a permutation of length ${n}.`);
     }
     const a = QR.data;
+    if (scanNonFinite(A, 'qrPivot')) {
+        a.fill(NaN);
+        tau.data.fill(NaN);
+        for (let j = 0; j < n; j++)
+            perm[j] = j;
+        return result;
+    }
     if (A !== QR)
         a.set(A.data);
     // vn1: current (downdated) partial column norms; vn2: norms at the last
@@ -809,12 +1230,7 @@ export function qrPivot(A, out) {
     const vn2 = new Float64Array(n);
     const w = new Float64Array(n);
     for (let j = 0; j < n; j++) {
-        let s = 0;
-        for (let i = 0; i < m; i++) {
-            const x = a[i * n + j];
-            s += x * x;
-        }
-        vn1[j] = Math.sqrt(s);
+        vn1[j] = norm2(a, j, n, m);
         vn2[j] = vn1[j];
         perm[j] = j;
     }
@@ -838,19 +1254,22 @@ export function qrPivot(A, out) {
         // Householder reflector that maps column j (rows j..m-1) to beta*e_j
         // (LAPACK `dlarfg`).
         const alpha = a[j * n + j];
-        let xs = 0;
-        for (let i = j + 1; i < m; i++) {
-            const x = a[i * n + j];
-            xs += x * x;
-        }
-        const xnorm = Math.sqrt(xs);
+        const xnorm = norm2(a, (j + 1) * n + j, n, m - j - 1);
         let tj = 0;
         if (xnorm !== 0) {
             const beta = alpha >= 0 ? -Math.hypot(alpha, xnorm) : Math.hypot(alpha, xnorm);
             tj = (beta - alpha) / beta;
-            const scale = 1 / (alpha - beta);
-            for (let i = j + 1; i < m; i++)
-                a[i * n + j] *= scale;
+            const denom = alpha - beta;
+            if (Math.abs(denom) >= MIN_NORMAL_RECIPROCAL_GUARD) {
+                const scale = 1 / denom;
+                for (let i = j + 1; i < m; i++)
+                    a[i * n + j] *= scale;
+            }
+            else {
+                // For a (sub)normal-range column the reciprocal would overflow: divide instead.
+                for (let i = j + 1; i < m; i++)
+                    a[i * n + j] /= denom;
+            }
             a[j * n + j] = beta;
         }
         tau.data[j] = tj;
@@ -889,12 +1308,7 @@ export function qrPivot(A, out) {
                 const temp = Math.max(0, 1 - r * r);
                 const ratio = vn1[c] / vn2[c];
                 if (temp * ratio * ratio <= tol3z) {
-                    let s = 0;
-                    for (let i = j + 1; i < m; i++) {
-                        const x = a[i * n + c];
-                        s += x * x;
-                    }
-                    vn1[c] = Math.sqrt(s);
+                    vn1[c] = norm2(a, (j + 1) * n + c, n, m - j - 1);
                     vn2[c] = vn1[c];
                 }
                 else {
@@ -918,15 +1332,19 @@ export function qrPivot(A, out) {
  * thin `Q`; for a tall matrix the remaining ones hold the part of `b`
  * orthogonal to the range of `A`, whose norm is the least-squares residual.
  * @throws {RangeError} If `b` or `out` does not match the factorization.
+ * @throws {TypeError} If `dec` is not a `QRPivotDecomposition`.
  */
 export function qrPivotMulQt(dec, b, out) {
+    checkRecord(dec, { matrices: ['QR'], vectors: ['tau'], arrays: ['perm'] }, 'qrPivotMulQt', 'decomposition', QR_PIVOT_LABEL);
     const { QR, tau } = dec;
     const m = QR.rows;
     const n = QR.cols;
     if (b.size !== m)
-        throw new RangeError(`Matrix qrPivotMulQt shape mismatch: ${m}x${n} vs vec(${b.size})`);
+        throw new RangeError(`Matrix.qrPivotMulQt: shape mismatch: ${m}x${n} vs vector of size ${b.size}.`);
+    if (out !== undefined)
+        checkVectorOut(out, `Matrix.qrPivotMulQt`);
     if (out !== undefined && out.size !== m)
-        throw new RangeError(`Matrix qrPivotMulQt out has size ${out.size}, expected ${m}`);
+        throw new RangeError(`Matrix.qrPivotMulQt: out has size ${out.size}, expected ${m}.`);
     const y = out ?? new Vector(m);
     if (y !== b)
         y.data.set(b.data);
@@ -954,8 +1372,10 @@ export function qrPivotMulQt(dec, b, out) {
  * need `Q` explicitly; solvers should prefer `qrPivotMulQt()`.
  * @param dec A factorization, as returned by `qrPivot()`.
  * @returns A new `rows x k` matrix with orthonormal columns.
+ * @throws {TypeError} If `dec` is not a `QRPivotDecomposition`.
  */
 export function qrPivotQ(dec) {
+    checkRecord(dec, { matrices: ['QR'], vectors: ['tau'], arrays: ['perm'] }, 'qrPivotQ', 'decomposition', QR_PIVOT_LABEL);
     const { QR, tau } = dec;
     const m = QR.rows;
     const n = QR.cols;
@@ -999,8 +1419,10 @@ export function qrPivotQ(dec) {
  * diagonal. Its diagonal has nonincreasing magnitude.
  * @param dec A factorization, as returned by `qrPivot()`.
  * @returns A new `k x cols` matrix.
+ * @throws {TypeError} If `dec` is not a `QRPivotDecomposition`.
  */
 export function qrPivotR(dec) {
+    checkRecord(dec, { matrices: ['QR'], vectors: ['tau'], arrays: ['perm'] }, 'qrPivotR', 'decomposition', QR_PIVOT_LABEL);
     const { QR, tau } = dec;
     const n = QR.cols;
     const k = tau.size;
@@ -1109,7 +1531,7 @@ function applyGivensCols(M, i, j, c, s) {
  *
  * Both sweeps are accumulated into `Q` via right-multiplication (the same
  * trick `householderQR` uses for its reflectors), so `Q * R` keeps
- * equaling `A'` throughout. Total cost is `O(m*n)`, versus
+ * equaling `A'` throughout. Total cost is `O(m*(m+n))` (the `m x m` `Q` is updated too), versus
  * `O(m*n*min(m,n))` for `A.add(u.outer(v)).qr()` from scratch — worth it
  * whenever updates are applied repeatedly, e.g. recursive least squares,
  * online/Kalman-filter-style estimation, or a quasi-Newton solver
@@ -1129,19 +1551,21 @@ function applyGivensCols(M, i, j, c, s) {
  * @returns `qrDecomp` itself, mutated in place, for chaining.
  * @throws {RangeError} If `Q` isn't square, or `Q`/`R`/`u`/`v`'s shapes
  * are inconsistent with each other.
+ * @throws {TypeError} If `qrDecomp` is not a `QRDecomposition`.
  */
 export function qrUpdateSelf(qrDecomp, u, v) {
+    checkRecord(qrDecomp, { matrices: ['Q', 'R'] }, 'qrUpdateSelf', 'qr', QR_LABEL);
     const { Q, R } = qrDecomp;
     const m = Q.rows;
     const n = R.cols;
     if (Q.rows !== Q.cols)
-        throw new RangeError(`Matrix.qrUpdateSelf: Q must be square, got ${Q.rows}x${Q.cols}`);
+        throw new RangeError(`Matrix.qrUpdateSelf: Q must be square, got ${Q.rows}x${Q.cols}.`);
     if (R.rows !== m)
-        throw new RangeError(`Matrix.qrUpdateSelf: shape mismatch: Q is ${m}x${m} but R has ${R.rows} rows`);
+        throw new RangeError(`Matrix.qrUpdateSelf: shape mismatch: Q is ${m}x${m} but R has ${R.rows} rows.`);
     if (u.size !== m)
-        throw new RangeError(`Matrix.qrUpdateSelf: u must have size ${m} (Q.rows), got ${u.size}`);
+        throw new RangeError(`Matrix.qrUpdateSelf: u must have size ${m} (Q.rows), got ${u.size}.`);
     if (v.size !== n)
-        throw new RangeError(`Matrix.qrUpdateSelf: v must have size ${n} (R.cols), got ${v.size}`);
+        throw new RangeError(`Matrix.qrUpdateSelf: v must have size ${n} (R.cols), got ${v.size}.`);
     // w = Q^T * u
     const w = new Float64Array(m);
     for (let i = 0; i < m; i++) {
@@ -1197,8 +1621,10 @@ export function qrUpdateSelf(qrDecomp, u, v) {
  * floating-point error) `qrDecomp.Q.matmul(qrDecomp.R)`'s value plus the
  * outer product of `u` and `v`.
  * @throws {RangeError} Same conditions as `qrUpdateSelf`.
+ * @throws {TypeError} If `qrDecomp` is not a `QRDecomposition`.
  */
 export function qrUpdate(qrDecomp, u, v) {
+    checkRecord(qrDecomp, { matrices: ['Q', 'R'] }, 'qrUpdate', 'qr', QR_LABEL);
     return qrUpdateSelf({ Q: qrDecomp.Q.copy(), R: qrDecomp.R.copy() }, u, v);
 }
 // -----------------------------------------------------------------
@@ -1420,7 +1846,7 @@ function cdiv(aRe, aIm, bRe, bIm, floor) {
  * @param hiTarget The target block's `hi` — the upper bound (inclusive)
  * of every summation below, since `y` is zero past it by construction.
  */
-function backSubstitute(T, blocks, blockIdx, hiTarget, lambdaRe, lambdaIm, yRe, yIm, floor) {
+function backSubstitute(T, blocks, blockIdx, hiTarget, lambdaRe, lambdaIm, yRe, yIm, floor, detFloor) {
     for (let bi = blockIdx - 1; bi >= 0; bi--) {
         const [p, q] = blocks[bi];
         if (p === q) {
@@ -1454,10 +1880,10 @@ function backSubstitute(T, blocks, blockIdx, hiTarget, lambdaRe, lambdaIm, yRe, 
         const detRe = detARe - detBRe, detIm = detAIm - detBIm;
         const [numPARe, numPAIm] = cmul(rpRe, rpIm, m11Re, m11Im);
         const [numPBRe, numPBIm] = cmul(m01Re, 0, rqRe, rqIm);
-        const [ypRe, ypIm] = cdiv(numPARe - numPBRe, numPAIm - numPBIm, detRe, detIm, floor);
+        const [ypRe, ypIm] = cdiv(numPARe - numPBRe, numPAIm - numPBIm, detRe, detIm, detFloor);
         const [numQARe, numQAIm] = cmul(m00Re, m00Im, rqRe, rqIm);
         const [numQBRe, numQBIm] = cmul(m10Re, 0, rpRe, rpIm);
-        const [yqRe, yqIm] = cdiv(numQARe - numQBRe, numQAIm - numQBIm, detRe, detIm, floor);
+        const [yqRe, yqIm] = cdiv(numQARe - numQBRe, numQAIm - numQBIm, detRe, detIm, detFloor);
         yRe[p] = ypRe;
         yIm[p] = ypIm;
         yRe[q] = yqRe;
@@ -1507,7 +1933,7 @@ function backSubstitute(T, blocks, blockIdx, hiTarget, lambdaRe, lambdaIm, yRe, 
  * @throws {Error} If the iteration budget is exhausted before every
  * block deflates (e.g. for a pathologically slow-converging matrix).
  */
-function schurForm(A, accumulateQ, tol, maxIterations) {
+function schurForm(A, accumulateQ, rtol, maxIterations) {
     const n = A.rows;
     const { H, Q } = hessenberg(A, accumulateQ);
     if (n === 1)
@@ -1549,7 +1975,7 @@ function schurForm(A, accumulateQ, tol, maxIterations) {
             let splitAt = -1;
             for (let k = hi; k > lo; k--) {
                 const s = Math.abs(H.getUnchecked(k - 1, k - 1)) + Math.abs(H.getUnchecked(k, k));
-                const threshold = tol * (s === 0 ? anorm : s);
+                const threshold = rtol * (s === 0 ? anorm : s);
                 if (Math.abs(H.getUnchecked(k, k - 1)) <= threshold) {
                     splitAt = k;
                     break;
@@ -1561,7 +1987,7 @@ function schurForm(A, accumulateQ, tol, maxIterations) {
                 break;
             }
             if (budget-- <= 0) {
-                throw new Error(`Matrix eigenvalues: failed to converge within the iteration budget (${maxIterations})`);
+                throw new Error(`Matrix.eigenvalues: failed to converge within the iteration budget (${maxIterations}).`);
             }
             its++;
             const size = hi - lo + 1;
@@ -1648,6 +2074,41 @@ function schurForm(A, accumulateQ, tol, maxIterations) {
     return { T: H, Q, blocks: finalBlocks };
 }
 /**
+ * Power of two that brings the entries of a matrix of largest magnitude `extent` into a range where the
+ * Hessenberg reduction and the shifted QR iteration are safe (their norms, deflation thresholds and
+ * Wilkinson shifts square and multiply entries, so they misbehave far from 1). `1` (no scaling, and so
+ * unchanged bits) while `extent` lies in `[2^-100, 2^100]`, and for a zero matrix.
+ * @param extent Largest absolute entry of the matrix, finite.
+ * @returns A power of two `sigma`, such that `A / sigma` has largest entry in `[1, 2)` when scaled.
+ */
+function eigenScale(extent) {
+    if (extent === 0 || (extent >= 2 ** -100 && extent <= 2 ** 100))
+        return 1;
+    let e = Math.floor(Math.log2(extent));
+    // Math.log2 may be off by one at the edges: make `2**e <= extent < 2**(e+1)` hold exactly.
+    if (2 ** e > extent)
+        e--;
+    else if (e < 1023 && 2 ** (e + 1) <= extent)
+        e++;
+    return 2 ** e;
+}
+/**
+ * Resolves and validates the options of `eigenvalues()` and `eig()`.
+ * @param options The user's options.
+ * @param n Matrix order, for the default iteration budget `30 * n`.
+ * @param who Name of the public method, for the error message.
+ * @throws {TypeError} If `options`, `rtol` or `maxIterations` has the wrong type.
+ * @throws {RangeError} If `rtol` is negative or `NaN`, or `maxIterations` is not a positive integer.
+ */
+function eigenOptions(options, n, who) {
+    checkOptions(options, who);
+    const rtol = options?.rtol ?? Number.EPSILON;
+    const maxIterations = options?.maxIterations ?? 30 * n;
+    checkNonNegative(rtol, 'rtol', who);
+    checkPositiveInteger(maxIterations, 'maxIterations', who);
+    return { rtol, maxIterations };
+}
+/**
  * Computes the eigenvalues of `A` (square), via `schurForm()` (Hessenberg
  * reduction + double-shift QR iteration with deflation — see that
  * function's doc comment for the algorithm). If you also need
@@ -1655,10 +2116,11 @@ function schurForm(A, accumulateQ, tol, maxIterations) {
  * same Schur form, which is cheaper than computing eigenvalues and then
  * eigenvectors separately.
  * @param A The matrix to decompose. Must be square.
- * @param options.tol Relative tolerance for the deflation test: a
+ * @param options Optional settings.
+ * @param options.rtol Relative tolerance for the deflation test: a
  * subdiagonal entry `H[k, k-1]` is treated as converged once
- * `abs(H[k, k-1]) <= tol * (abs(H[k-1,k-1]) + abs(H[k,k]))` (falling back
- * to `tol * norm` when that sum is `0`). Defaults to `Number.EPSILON`,
+ * `abs(H[k, k-1]) <= rtol * (abs(H[k-1,k-1]) + abs(H[k,k]))` (falling back
+ * to `rtol * norm` when that sum is `0`). Defaults to `Number.EPSILON`,
  * i.e. one unit in the last place — the same machine-precision
  * convention LAPACK (`dlamch('P')`) and EISPACK use for this test.
  * @param options.maxIterations Total shifted-QR iteration budget across
@@ -1672,23 +2134,31 @@ function schurForm(A, accumulateQ, tol, maxIterations) {
  * @throws {RangeError} If `A` is not square.
  * @throws {Error} If the iteration budget is exhausted before every
  * block deflates (e.g. for a pathologically slow-converging matrix).
+ * @throws {RangeError} If `rtol` is negative or `NaN`, if `maxIterations` is
+ *   not a positive integer, or if `A` has an infinite entry.
+ * @throws {TypeError} If `options`, `rtol` or `maxIterations` has the wrong
+ *   type.
  */
 export function eigenvalues(A, options) {
-    if (A.rows !== A.cols)
-        throw new RangeError(`Matrix eigenvalues requires a square matrix, got ${A.rows}x${A.cols}`);
+    assertSquare(A, 'eigenvalues');
     const n = A.rows;
-    const tol = options?.tol ?? Number.EPSILON;
-    const maxIterations = options?.maxIterations ?? 30 * n;
-    const { T, blocks } = schurForm(A, false, tol, maxIterations);
+    const { rtol, maxIterations } = eigenOptions(options, n, 'eigenvalues');
+    const extent = scanExtent(A, 'eigenvalues');
+    if (extent !== extent) {
+        return Array.from({ length: n }, () => ({ re: NaN, im: NaN }));
+    }
+    // Exact power-of-two scaling, as dgeev does: eigenvalues scale with the matrix.
+    const sigma = eigenScale(extent);
+    const { T, blocks } = schurForm(sigma === 1 ? A : scaledCopy(A, sigma), false, rtol, maxIterations);
     const result = new Array(n);
     for (const [lo, hi] of blocks) {
         if (hi === lo) {
-            result[lo] = { re: T.getUnchecked(lo, lo), im: 0 };
+            result[lo] = { re: T.getUnchecked(lo, lo) * sigma, im: 0 };
         }
         else {
             const [e1, e2] = solve2x2Eigs(T.getUnchecked(lo, lo), T.getUnchecked(lo, hi), T.getUnchecked(hi, lo), T.getUnchecked(hi, hi));
-            result[lo] = e1;
-            result[hi] = e2;
+            result[lo] = { re: e1.re * sigma, im: e1.im * sigma };
+            result[hi] = { re: e2.re * sigma, im: e2.im * sigma };
         }
     }
     return result;
@@ -1721,13 +2191,23 @@ export function eigenvalues(A, options) {
  * @throws {RangeError} If `A` is not square.
  * @throws {Error} If the iteration budget is exhausted before every
  * block deflates.
+ * @throws {RangeError} If `rtol` is negative or `NaN`, if `maxIterations` is
+ *   not a positive integer, or if `A` has an infinite entry.
+ * @throws {TypeError} If `options`, `rtol` or `maxIterations` has the wrong
+ *   type.
  */
 export function eig(A, options) {
-    if (A.rows !== A.cols)
-        throw new RangeError(`Matrix eig requires a square matrix, got ${A.rows}x${A.cols}`);
+    assertSquare(A, 'eig');
     const n = A.rows;
-    const tol = options?.tol ?? Number.EPSILON;
-    const maxIterations = options?.maxIterations ?? 30 * n;
+    const { rtol, maxIterations } = eigenOptions(options, n, 'eig');
+    const extent = scanExtent(A, 'eig');
+    if (extent !== extent) {
+        return Array.from({ length: n }, () => ({
+            value: { re: NaN, im: NaN },
+            vectorRe: new Vector(n).fill(NaN),
+            vectorIm: new Vector(n).fill(NaN)
+        }));
+    }
     if (n === 1) {
         return [
             {
@@ -1737,7 +2217,10 @@ export function eig(A, options) {
             }
         ];
     }
-    const { T, Q, blocks } = schurForm(A, true, tol, maxIterations);
+    // Exact power-of-two scaling, as dgeev does: the eigenvectors are unaffected, the eigenvalues are
+    // scaled back on output.
+    const sigma = eigenScale(extent);
+    const { T, Q, blocks } = schurForm(sigma === 1 ? A : scaledCopy(A, sigma), true, rtol, maxIterations);
     const Qt = Q; // accumulateQ was true, so Q is always populated here.
     // Floor for the back-substitution denominator, guarding against
     // (near-)repeated eigenvalues landing on the diagonal — the same role
@@ -1746,7 +2229,12 @@ export function eig(A, options) {
     for (let i = 0; i < n; i++)
         for (let j = i; j < n; j++)
             tnorm += Math.abs(T.getUnchecked(i, j));
-    const floor = Number.EPSILON * Math.max(tnorm, 1);
+    // Relative to the (scaled) matrix, so that small matrices get small floors; the lower bound only
+    // keeps `floor * floor` representable for a zero matrix.
+    const floor = Number.EPSILON * Math.max(tnorm, 2 ** -400);
+    // The determinant of a shifted 2x2 block is quadratic in the entries of `T`: its floor is smaller
+    // than `floor` by the same factor when `T` is small (and equal to it when `tnorm >= 1`).
+    const detFloor = floor * Math.min(1, Math.max(tnorm, 2 ** -100));
     const result = new Array(n);
     for (let blockIdx = 0; blockIdx < blocks.length; blockIdx++) {
         const [lo, hi] = blocks[blockIdx];
@@ -1759,7 +2247,7 @@ export function eig(A, options) {
             const lambda = T.getUnchecked(lo, lo);
             const yRe = new Float64Array(n), yIm = new Float64Array(n);
             yRe[lo] = 1;
-            backSubstitute(T, blocks, blockIdx, lo, lambda, 0, yRe, yIm, floor);
+            backSubstitute(T, blocks, blockIdx, lo, lambda, 0, yRe, yIm, floor, detFloor);
             const vRe = new Array(n).fill(0);
             for (let i = 0; i < n; i++) {
                 let sum = 0;
@@ -1775,7 +2263,7 @@ export function eig(A, options) {
                 for (let i = 0; i < n; i++)
                     vRe[i] /= norm;
             result[lo] = {
-                value: { re: lambda, im: 0 },
+                value: { re: lambda * sigma, im: 0 },
                 vectorRe: new Vector(vRe),
                 vectorIm: new Vector(new Array(n).fill(0))
             };
@@ -1803,7 +2291,7 @@ export function eig(A, options) {
             yIm[lo] = v0im;
             yRe[hi] = v1re;
             yIm[hi] = v1im;
-            backSubstitute(T, blocks, blockIdx, hi, lamRe, lamIm, yRe, yIm, floor);
+            backSubstitute(T, blocks, blockIdx, hi, lamRe, lamIm, yRe, yIm, floor, detFloor);
             const vRe = new Array(n).fill(0), vIm = new Array(n).fill(0);
             for (let i = 0; i < n; i++) {
                 let sRe = 0, sIm = 0;
@@ -1846,12 +2334,12 @@ export function eig(A, options) {
                 }
             const vImConj = vIm.map((x) => -x);
             result[lo] = {
-                value: { re: lamRe, im: lamIm },
+                value: { re: lamRe * sigma, im: lamIm * sigma },
                 vectorRe: new Vector(vRe),
                 vectorIm: new Vector(vIm)
             };
             result[hi] = {
-                value: { re: lamRe, im: -lamIm },
+                value: { re: lamRe * sigma, im: -lamIm * sigma },
                 vectorRe: new Vector(vRe),
                 vectorIm: new Vector(vImConj)
             };
@@ -1859,4 +2347,3 @@ export function eig(A, options) {
     }
     return result;
 }
-//# sourceMappingURL=Matrix.linalg.js.map

@@ -381,7 +381,7 @@ if (canvas) {
                 // perception zone and accumulate cohesion/alignment/separation
                 // sums together, instead of building a `neighbors` array and
                 // re-iterating it three times. sumPos/sumVel/accS are mutated
-                // in place (addSelf/addScaled) rather than reassigned, since
+                // in place (addSelf/addScaledSelf) rather than reassigned, since
                 // each is a fresh, unaliased accumulator for this bird only.
                 let neighborCount = 0;
                 const sumPos = new Vec3();
@@ -400,7 +400,7 @@ if (canvas) {
                                 if (other === bird) continue;
 
                                 // scratch = other.pos - bird.pos, no allocation.
-                                scratch.subVectors(other.pos, bird.pos);
+                                scratch.setSub(other.pos, bird.pos);
                                 const dist = scratch.norm();
                                 if (dist === 0 || dist > state.Rp) continue;
                                 if (scratch.dot(bird.vel) / (dist * speed) < cosPhi) continue;
@@ -415,7 +415,7 @@ if (canvas) {
                                     // scratch scaled by the negated factor
                                     // instead of allocating a second temporary
                                     // vector for bird.pos.sub(other.pos).
-                                    accS.addScaled(scratch, -((state.Ks * overlap) / dist));
+                                    accS.addScaledSelf(scratch, -((state.Ks * overlap) / dist));
                                 }
                             }
                         }

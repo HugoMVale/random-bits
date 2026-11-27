@@ -17,9 +17,13 @@ The `pyproject.toml` is unrelated to the site itself; it's just a scratch enviro
 
 ```sh
 npm install
+npm run build:numeric-js
 npm run lint
 npm run format:check
 hugo server
 ```
 
 Run `npm run format` to format the authored JavaScript and `package.json`.
+Node.js 22 or later is required. After changing the pinned `numerics-js` dependency,
+run `npm run build:numeric-js` and commit the updated browser modules in
+`static/js/numeric-js/`. These modules are tracked so Hugo can also run without npm.

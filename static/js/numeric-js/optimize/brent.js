@@ -3,7 +3,7 @@ import { copysign } from '../math.js';
  * Finds a local minimum of a scalar function `f(x)` using Brent's method, given
  * a bracketing interval.
  *
- * Brent's method is a derivative-free optimize algorithm that combines
+ * Brent's method is a derivative-free optimization algorithm that combines
  * golden-section search with inverse parabolic interpolation. It maintains a
  * bracketing interval known to contain a local minimum and iteratively
  * narrows it: when the function behaves smoothly it attempts a fast
@@ -18,10 +18,10 @@ import { copysign } from '../math.js';
  * @param f Function to minimize.
  * @param xa One end of the bracketing interval.
  * @param xb Other end of the bracketing interval.
- * @param options Optional settings.
- * @param options.tolx Stop when the search interval shrinks to approximately this width. Defaults to `1e-8`.
- * @param options.maxIter Maximum number of iterations. Defaults to `50`.
- * @returns Optimization result containing the minimum, function value, and convergence information.
+ * @param options Optional settings; see {@link BrentOptions}.
+ * @returns A {@link BrentResult} with the minimizer, the function value and convergence information.
+ * @throws {RangeError} If `xa` or `xb` is not finite, if `tolx` is not finite and
+ * non-negative, or if `maxIter` is not a strictly positive integer.
  *
  * @example
  * ```ts
@@ -38,13 +38,22 @@ import { copysign } from '../math.js';
  *   success: true,
  *   message: '|dx| <= tolx',
  *   evaluations: 19,
- *   x: 0.62996052,
- *   fx: 0.52752961
+ *   x: 0.6299605196128919,
+ *   fx: 0.5275296062894226
  * }
  * ```
  */
 export function brent(f, xa, xb, options = {}) {
     const { tolx = 1e-8, maxIter = 50 } = options;
+    if (!Number.isFinite(xa) || !Number.isFinite(xb)) {
+        throw new RangeError(`brent: xa and xb must be finite, got ${xa} and ${xb}.`);
+    }
+    if (!(Number.isFinite(tolx) && tolx >= 0)) {
+        throw new RangeError(`brent: tolx must be finite and non-negative, got ${tolx}.`);
+    }
+    if (!Number.isInteger(maxIter) || maxIter < 1) {
+        throw new RangeError(`brent: maxIter must be a strictly positive integer, got ${maxIter}.`);
+    }
     // Golden ratio constant: (3 - sqrt(5)) / 2
     const GOLDEN = 0.38196601125010515;
     const EPS = Number.EPSILON;
@@ -69,7 +78,7 @@ export function brent(f, xa, xb, options = {}) {
                 message: '|dx| <= tolx',
                 evaluations: nFev,
                 x,
-                fx: fx
+                fx
             };
         }
         let p;
@@ -147,7 +156,6 @@ export function brent(f, xa, xb, options = {}) {
         message: `Maximum number of iterations (${maxIter}) reached.`,
         evaluations: nFev,
         x,
-        fx: fx
+        fx
     };
 }
-//# sourceMappingURL=brent.js.map

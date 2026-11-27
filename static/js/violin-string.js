@@ -21,6 +21,7 @@
  */
 
 import { createVelocityVerlet } from './numeric-js/ode/verlet.js';
+import { Vector } from './numeric-js/linalg.js';
 import { renderMath } from './katex-render.js';
 
 const canvas = document.getElementById('violin-string');
@@ -250,7 +251,7 @@ if (canvas) {
 
     let mode = 'pluck';
     let dx, dt, c, integrator;
-    let u, v, a, aNext;
+    let u, v, a, verletState;
     let playing = false;
     let rafId = null;
     let timeAccumulator = 0;
@@ -328,14 +329,22 @@ if (canvas) {
         dt = 0.5 * dtCFL;
 
         if (!u) {
-            u = new Float64Array(N);
-            v = new Float64Array(N);
-            a = new Float64Array(N);
-            aNext = new Float64Array(N);
+            verletState = {
+                u: new Vector(N),
+                v: new Vector(N),
+                a: new Vector(N),
+                aNext: new Vector(N),
+            };
+            ({ data: u } = verletState.u);
+            ({ data: v } = verletState.v);
+            ({ data: a } = verletState.a);
         }
 
         x_bow = Math.min(x_bow, state.L * 0.99);
-        integrator = createVelocityVerlet(computeAcceleration);
+        integrator = createVelocityVerlet((uVec, vVec, aOut) => {
+            computeAcceleration(uVec.data, vVec.data, aOut.data);
+            return aOut;
+        });
         computeAcceleration(u, v, a);
         updateDisplays();
     }
@@ -499,7 +508,7 @@ if (canvas) {
         const maxSteps = 2500;
 
         while (timeAccumulator >= dt && steps < maxSteps) {
-            integrator({ u, v, a, aNext }, dt);
+            integrator(verletState, dt);
             timeAccumulator -= dt;
             simTimeElapsed += dt;
             steps++;

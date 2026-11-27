@@ -18,5 +18,4 @@
 export { bisection } from './roots/bisection.js';
 export { brent } from './roots/brent.js';
 export { secant } from './roots/secant.js';
-export { quasiNewton } from './roots/newton.js';
-//# sourceMappingURL=roots.js.map
+export { quasiNewton } from './roots/quasiNewton.js';

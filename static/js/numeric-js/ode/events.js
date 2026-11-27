@@ -7,6 +7,8 @@ import { brent } from '../roots/brent.js';
  * @param who Name of the calling solver, used as prefix of error messages.
  * @throws {TypeError} If `events` is not an array or an event function is not a function.
  * @throws {RangeError} If `direction` or `terminal` of an event is invalid.
+ *
+ * @internal
  */
 export function validateEvents(events, who) {
     if (!Array.isArray(events))
@@ -38,6 +40,8 @@ export function validateEvents(events, who) {
  *
  * Only sign changes between accepted points are detected; two crossings inside one step cancel
  * and go unnoticed, so `hMax` should be used to bound the step if that matters.
+ *
+ * @internal
  */
 export class EventDetector {
     /** Located occurrences so far, in chronological order. */
@@ -112,7 +116,7 @@ export class EventDetector {
                 fb: g1
             });
             // `success` is deliberately ignored: on a flat root the iteration cap is reached,
-            //  but the best estimate is still a point of the bracket very close to the root.
+            // but the best estimate is still a point of the bracket very close to the root.
             const t = root.x;
             const y = new Vector(this.dim);
             y.set((t === tNew ? yNew : dense(t, work)).data);
@@ -139,4 +143,3 @@ export class EventDetector {
         return terminal;
     }
 }
-//# sourceMappingURL=events.js.map

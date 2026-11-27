@@ -41,16 +41,17 @@ const P0001 = 1e-4;
  *   Argonne National Laboratory, ANL-80-74, 1980.
  *
  * @param f Residual function, returning `m >= n` components.
- * @param x0 Initial guess for the minimizer.
+ * @param x0 Initial guess for the minimizer: a `Vector`, a plain `number[]` or a `Float64Array`.
  * @param options Configuration options for the solver.
- * @returns A `LevenbergMarquardtResult` with the solution and diagnostics.
+ * @returns A {@link LevenbergMarquardtResult} with the solution and diagnostics.
+ * @throws {TypeError} If `x0` or `options.sclx` is not a `VectorLike`.
  * @throws {RangeError} If `x0` has no components, if `f(x0)` has fewer
  * components than `x0` (or `f` later returns a different number of
  * components), if `tolf`, `tolx`, `tolg` or `trustLenFactor` are not
  * valid, if `maxFunEvals` or `maxIter` are not strictly positive integers
  * (`maxIter` may also be `Infinity`), if `sclx` does not have the size of
- * `x0`, or if `jac` does not return an `m`×`n` matrix.
- * @throws {Error} If `sclx` contains a value that is not strictly positive.
+ * `x0` or contains a value that is not strictly positive, or if `jac` does not return an
+ * `m`×`n` matrix.
  *
  * @example
  * ```ts
@@ -62,7 +63,7 @@ const P0001 = 1e-4;
  * const y = [3.02, 1.81, 1.12, 0.66, 0.41, 0.24];
  * const residuals = (p: Vector) =>
  *     Vector.from(t.map((ti, i) => p.get(0) * Math.exp(-p.get(1) * ti) - y[i]));
- * const result = levenbergMarquardt(residuals, Vector.from([1, 1]));
+ * const result = levenbergMarquardt(residuals, [1, 1]);
  * console.log(result);
  * ```
  *
@@ -72,7 +73,7 @@ const P0001 = 1e-4;
  *   method: 'Levenberg-Marquardt (Trust region, Adaptive scaling)',
  *   success: true,
  *   message: 'Both the actual and predicted relative reductions in ||f||² are at most tolf.',
- *   evaluationsFunction: 23,
+ *   evaluations: 23,
  *   evaluationsJacobian: 0,
  *   iterations: 7,
  *   x: Vector {
@@ -111,10 +112,11 @@ const P0001 = 1e-4;
  * ```
  */
 export function levenbergMarquardt(f, x0, options = {}) {
-    let x = x0.copy();
+    // Owned copy: it may be returned as the result, so it must never alias the caller's data.
+    let x = Vector.asVector(x0, true);
     const n = x.size;
     if (n === 0) {
-        throw new RangeError('levenbergMarquardt: x0 must have at least one component');
+        throw new RangeError('levenbergMarquardt: x0 must have at least one component.');
     }
     const tolf = options.tolf ?? SQRT_EPS;
     const tolx = options.tolx ?? SQRT_EPS;
@@ -125,30 +127,30 @@ export function levenbergMarquardt(f, x0, options = {}) {
         ['tolg', tolg]
     ]) {
         if (!(value >= 0)) {
-            throw new RangeError(`levenbergMarquardt: ${name} must be a nonnegative number, got ${value}`);
+            throw new RangeError(`levenbergMarquardt: ${name} must be a nonnegative number, got ${value}.`);
         }
     }
     const maxFunEvals = options.maxFunEvals ?? 100 * (n + 1);
     if (!(Number.isInteger(maxFunEvals) && maxFunEvals >= 1)) {
-        throw new RangeError(`levenbergMarquardt: maxFunEvals must be a finite strictly positive integer, got ${maxFunEvals}`);
+        throw new RangeError(`levenbergMarquardt: maxFunEvals must be a finite strictly positive integer, got ${maxFunEvals}.`);
     }
     const maxIter = options.maxIter ?? Infinity;
     if (!(maxIter === Infinity || (Number.isInteger(maxIter) && maxIter >= 1))) {
-        throw new RangeError(`levenbergMarquardt: maxIter must be a strictly positive integer or Infinity, got ${maxIter}`);
+        throw new RangeError(`levenbergMarquardt: maxIter must be a strictly positive integer or Infinity, got ${maxIter}.`);
     }
     const factor = options.trustLenFactor ?? 100;
     if (!(factor > 0 && Number.isFinite(factor))) {
-        throw new RangeError(`levenbergMarquardt: trustLenFactor must be a finite strictly positive number, got ${factor}`);
+        throw new RangeError(`levenbergMarquardt: trustLenFactor must be a finite strictly positive number, got ${factor}.`);
     }
     let userSclx;
     if (options.sclx !== undefined) {
-        userSclx = options.sclx.copy();
+        userSclx = Vector.asVector(options.sclx, true);
         if (userSclx.size !== n) {
-            throw new RangeError(`levenbergMarquardt: sclx must have ${n} components, got ${userSclx.size}`);
+            throw new RangeError(`levenbergMarquardt: sclx must have ${n} components, got ${userSclx.size}.`);
         }
         for (let i = 0; i < n; i++) {
             if (!(userSclx.get(i) > 0))
-                throw new Error('levenbergMarquardt: sclx must contain strictly positive values');
+                throw new RangeError('levenbergMarquardt: sclx must contain strictly positive values.');
         }
     }
     const sclx = userSclx ?? scaleVector(x);
@@ -162,21 +164,21 @@ export function levenbergMarquardt(f, x0, options = {}) {
         nFev += 1;
         const r = f(xv);
         if (m >= 0 && r.size !== m) {
-            throw new RangeError(`levenbergMarquardt: f must return ${m} components, got ${r.size}`);
+            throw new RangeError(`levenbergMarquardt: f must return ${m} components, got ${r.size}.`);
         }
         return r;
     };
     let fvec = countedF(x);
     m = fvec.size;
     if (m < n) {
-        throw new RangeError(`levenbergMarquardt: f(x0) must have at least ${n} components (as many as x0), got ${m}`);
+        throw new RangeError(`levenbergMarquardt: f(x0) must have at least ${n} components (as many as x0), got ${m}.`);
     }
     let J = null;
     const failure = (message) => ({
         method,
         success: false,
         message,
-        evaluationsFunction: nFev,
+        evaluations: nFev,
         evaluationsJacobian: nJev,
         iterations: 0,
         x,
@@ -194,7 +196,7 @@ export function levenbergMarquardt(f, x0, options = {}) {
             const Jv = options.jac(xv);
             nJev += 1;
             if (Jv.rows !== m || Jv.cols !== n) {
-                throw new RangeError(`levenbergMarquardt: jac must return a ${m}x${n} matrix, got ${Jv.rows}x${Jv.cols}`);
+                throw new RangeError(`levenbergMarquardt: jac must return a ${m}x${n} matrix, got ${Jv.rows}x${Jv.cols}.`);
             }
             return Jv;
         }
@@ -209,7 +211,7 @@ export function levenbergMarquardt(f, x0, options = {}) {
         const Jfd = jacobianForward(countedF, x, { fx: fvec, sclx, epsf: options.epsf });
         const epsfEff = options.epsf !== undefined ? Math.max(options.epsf, EPS) : EPS;
         const tol = 1e2 * Math.sqrt(epsfEff);
-        if (!J.allClose(Jfd, tol, tol)) {
+        if (!J.allClose(Jfd, { atol: tol, rtol: tol })) {
             return failure('User-provided Jacobian `jac` does not match finite-difference approximation.');
         }
     }
@@ -227,9 +229,9 @@ export function levenbergMarquardt(f, x0, options = {}) {
     const diag = new Float64Array(n);
     const step = new Float64Array(n);
     const sdiag = new Float64Array(n);
-    const w1 = new Float64Array(n);
-    const w2 = new Float64Array(n);
-    const w3 = new Float64Array(n);
+    const wa1 = new Float64Array(n);
+    const wa2 = new Float64Array(n);
+    const wa3 = new Float64Array(n);
     let fnorm = enorm(fvec.data);
     const fnorm0 = fnorm;
     let xnorm = 0;
@@ -269,9 +271,9 @@ export function levenbergMarquardt(f, x0, options = {}) {
         if (iterations === 0) {
             for (let j = 0; j < n; j++) {
                 diag[j] = userSclx ? userSclx.get(j) : acnorm[j] === 0 ? 1 : acnorm[j];
-                w1[j] = diag[j] * x.get(j);
+                wa1[j] = diag[j] * x.get(j);
             }
-            xnorm = enorm(w1, n);
+            xnorm = enorm(wa1, n);
             delta = factor * xnorm;
             if (delta === 0)
                 delta = factor;
@@ -311,14 +313,14 @@ export function levenbergMarquardt(f, x0, options = {}) {
         let ratio;
         do {
             // Levenberg-Marquardt parameter and step.
-            par = lmpar(n, rbuf, dec.perm, diag, qtf, delta, par, step, sdiag, w1, w2, w3);
+            par = lmpar(n, rbuf, dec.perm, diag, qtf, delta, par, step, sdiag, wa1, wa2, wa3);
             const xTrial = new Vector(n);
             for (let j = 0; j < n; j++) {
                 step[j] = -step[j];
                 xTrial.data[j] = x.data[j] + step[j];
-                w1[j] = diag[j] * step[j];
+                wa1[j] = diag[j] * step[j];
             }
-            const pnorm = enorm(w1, n);
+            const pnorm = enorm(wa1, n);
             // On the first iteration, adjust the initial step bound.
             if (iterations === 0)
                 delta = Math.min(delta, pnorm);
@@ -333,13 +335,13 @@ export function levenbergMarquardt(f, x0, options = {}) {
                 actred = 1 - d1 * d1;
             }
             // Scaled predicted reduction and scaled directional derivative.
-            w1.fill(0);
+            wa1.fill(0);
             for (let j = 0; j < n; j++) {
                 const temp = step[dec.perm[j]];
                 for (let i = 0; i <= j; i++)
-                    w1[i] += rbuf[i * n + j] * temp;
+                    wa1[i] += rbuf[i * n + j] * temp;
             }
-            const temp1 = enorm(w1, n) / fnorm;
+            const temp1 = enorm(wa1, n) / fnorm;
             const temp2 = (Math.sqrt(par) * pnorm) / fnorm;
             const prered = temp1 * temp1 + (temp2 * temp2) / P5;
             const dirder = -(temp1 * temp1 + temp2 * temp2);
@@ -362,8 +364,8 @@ export function levenbergMarquardt(f, x0, options = {}) {
                 x = xTrial;
                 fvec = fTrial;
                 for (let j = 0; j < n; j++)
-                    w1[j] = diag[j] * x.data[j];
-                xnorm = enorm(w1, n);
+                    wa1[j] = diag[j] * x.data[j];
+                xnorm = enorm(wa1, n);
                 fnorm = fnorm1;
                 iterations += 1;
                 jacStale = true;
@@ -448,7 +450,7 @@ export function levenbergMarquardt(f, x0, options = {}) {
         method,
         success,
         message,
-        evaluationsFunction: nFev,
+        evaluations: nFev,
         evaluationsJacobian: nJev,
         iterations,
         x,
@@ -457,4 +459,3 @@ export function levenbergMarquardt(f, x0, options = {}) {
         Jx: J
     };
 }
-//# sourceMappingURL=levenbergMarquardt.js.map

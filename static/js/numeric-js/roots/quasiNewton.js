@@ -3,6 +3,8 @@ import { Matrix } from '../linalg/Matrix.js';
 import { jacobianForward, scaleVector } from '../numdiff.js';
 import { lineSearch } from './lineSearch.js';
 import { dogleg } from './dogleg.js';
+import { relativeStepLength } from './common.js';
+import { validateMaxIter, validateTolerance } from './validation.js';
 const EPS = Number.EPSILON;
 const SQRT_EPS = Math.sqrt(EPS);
 /**
@@ -36,20 +38,23 @@ const SQRT_EPS = Math.sqrt(EPS);
  * - J.E. Dennis Jr., R.B. Schnabel, "Numerical Methods for Unconstrained
  *   Optimization and Nonlinear Equations", SIAM, 1996.
  *
- * @param f Function whose root is to be found.
- * @param x0 Initial guess for the root. If no user-defined `sclx` is
- * provided, the scaling factors are determined from this value.
- * @param options Configuration options for the solver.
- * @returns A `VectorRootResult` with the root solution and diagnostics.
- *
  * Non-finite values (`NaN` or `±Infinity`) are handled as follows: if `f(x0)`
  * or a Jacobian is not finite, the solver returns a failure result
  * (`success: false`). If `f` is not finite at a trial point, the global
  * strategies reject the step and backtrack, whereas with `globalMethod: null`
  * the solver returns a failure result.
- * @throws {RangeError} If `x0` has no components, if `maxIter` is not a finite
- * strictly positive integer, if `f(x0)` has a different dimension than `x0`,
- * or if `J0` or `jac(x0)` is not an `n`×`n` matrix.
+ *
+ * @param f Function whose root is to be found. It must map `n` unknowns to `n` equations.
+ * @param x0 Initial guess for the root: a `Vector`, a plain `number[]` or a `Float64Array`.
+ * If no user-defined `sclx` is provided, the scaling factors are determined from this value.
+ * @param options Configuration options for the solver; see {@link QuasiNewtonOptions}.
+ * @returns A `VectorRootResult` with the root solution and diagnostics.
+ * @throws {TypeError} If `x0`, `options.sclx` or `options.sclf` is not a `VectorLike`.
+ * @throws {RangeError} If `x0` has no components, if `sclx` or `sclf` does not have as many
+ * components as `x0` (`f` maps `n` unknowns to `n` equations), if `maxIter` is not a finite
+ * strictly positive integer, if `tolx`, `tolf`, `maxLenFactor`, `trustLen` or `epsf` is outside its
+ * documented range, if `f(x0)` has a different dimension than `x0`, if `J0` is not an `n`×`n`
+ * matrix, or if `jac` returns a matrix that is not `n`×`n` (at any iteration).
  * @throws {Error} If `sclx` or `sclf` contains a value that is not strictly
  * positive, or if `globalMethod` is not `'line-search'`, `'dogleg'`, or
  * `null`.
@@ -72,7 +77,7 @@ const SQRT_EPS = Math.sqrt(EPS);
  *         (C0 - C) / tau + k1 * A * B - k2 * C * B,
  *     ]);
  * };
- * const result = quasiNewton(f, Vector.from([0.5, 1.0, 0.5]));
+ * const result = quasiNewton(f, [0.5, 1.0, 0.5]);
  * console.log(result);
  * ```
  *
@@ -81,8 +86,8 @@ const SQRT_EPS = Math.sqrt(EPS);
  * {
  *   method: 'Quasi-Newton (Global: Dogleg, Broyden update)',
  *   success: true,
- *   message: '||sclf*f(x)||∞ ≤ tolf',
- *   evaluationsFunction: 11,
+ *   message: 'Scaled residual ||sclf*f(x)||∞ is at most `tolf`.',
+ *   evaluations: 11,
  *   evaluationsJacobian: 0,
  *   iterations: 5,
  *   x: Vector {
@@ -118,25 +123,43 @@ const SQRT_EPS = Math.sqrt(EPS);
  * ```
  */
 export function quasiNewton(f, x0, options = {}) {
-    const n = x0.size;
+    // Owned copy: it becomes the first iterate, which may be returned, so it must never alias
+    // the caller's data.
+    const x0v = Vector.asVector(x0, true);
+    const n = x0v.size;
     if (n === 0) {
-        throw new RangeError('quasiNewton: x0 must have at least one component');
+        throw new RangeError('quasiNewton: x0 must have at least one component.');
     }
-    if (options.maxIter !== undefined &&
-        !(Number.isInteger(options.maxIter) && options.maxIter >= 1)) {
-        throw new RangeError(`quasiNewton: maxIter must be a finite strictly positive integer, got ${options.maxIter}`);
+    // Option ranges. Non-finite or non-positive values would otherwise make the solver loop
+    // forever (e.g. `tolx <= 0` or `NaN` radii in dogleg) or fail with obscure errors.
+    if (options.maxIter !== undefined)
+        validateMaxIter('quasiNewton', options.maxIter);
+    validateTolerance('quasiNewton', 'tolx', options.tolx, true);
+    validateTolerance('quasiNewton', 'tolf', options.tolf);
+    validateTolerance('quasiNewton', 'epsf', options.epsf);
+    if (options.maxLenFactor !== undefined && !(options.maxLenFactor > 0)) {
+        throw new RangeError(`quasiNewton: maxLenFactor must be strictly positive, got ${options.maxLenFactor}.`);
     }
-    options.sclx?.map((value) => {
-        if (!(value > 0))
-            throw new Error('quasiNewton: sclx must contain strictly positive values');
-        return value;
-    });
-    options.sclf?.map((value) => {
-        if (!(value > 0))
-            throw new Error('quasiNewton: sclf must contain strictly positive values');
-        return value;
-    });
-    const sclx = options.sclx ?? scaleVector(x0);
+    if (options.trustLen !== undefined && Number.isNaN(options.trustLen)) {
+        throw new RangeError('quasiNewton: trustLen must not be NaN.');
+    }
+    // Scaling factors are only read, so they are not copied.
+    const sclxUser = options.sclx === undefined ? undefined : Vector.asVector(options.sclx);
+    const sclfUser = options.sclf === undefined ? undefined : Vector.asVector(options.sclf);
+    for (const [name, v] of [
+        ['sclx', sclxUser],
+        ['sclf', sclfUser]
+    ]) {
+        if (v === undefined)
+            continue;
+        if (v.size !== n) {
+            throw new RangeError(`quasiNewton: ${name} must have ${n} components, got ${v.size}.`);
+        }
+        if (!v.data.every((value) => value > 0)) {
+            throw new Error(`quasiNewton: ${name} must contain strictly positive values.`);
+        }
+    }
+    const sclx = sclxUser ?? scaleVector(x0v);
     const tolx = options.tolx ?? 1e-10;
     const tolf = options.tolf ?? 1e-5;
     const maxIter = options.maxIter ?? 100;
@@ -145,7 +168,7 @@ export function quasiNewton(f, x0, options = {}) {
     const jacCheck = options.jacCheck ?? true;
     const globalMethod = options.globalMethod === undefined ? 'dogleg' : options.globalMethod;
     if (globalMethod !== null && globalMethod !== 'line-search' && globalMethod !== 'dogleg') {
-        throw new Error(`quasiNewton: unknown globalMethod '${String(globalMethod)}'`);
+        throw new Error(`quasiNewton: unknown globalMethod '${String(globalMethod)}'.`);
     }
     let method = 'Quasi-Newton';
     const methodOptions = [`Global: ${titleCase(globalMethod ?? 'none')}`];
@@ -164,7 +187,7 @@ export function quasiNewton(f, x0, options = {}) {
         method,
         success: false,
         message,
-        evaluationsFunction: nFev,
+        evaluations: nFev,
         evaluationsJacobian: nJev,
         iterations,
         x,
@@ -172,22 +195,26 @@ export function quasiNewton(f, x0, options = {}) {
         Jx
     });
     // Evaluates the Jacobian at `x` (with `fx = f(x)`), either with the user-supplied
-    // `jac` or by forward finite differences, and counts the evaluations.
-    const evaluateJacobian = (x, fx) => {
+    // `jac` or by forward finite differences, and counts the evaluations. `at` names the point in
+    // error messages.
+    const evaluateJacobian = (x, fx, at) => {
         let J;
         if (options.jac) {
             J = options.jac(x);
             nJev += 1;
+            if (J.rows !== n || J.cols !== n) {
+                throw new RangeError(`quasiNewton: jac(${at}) must have dimensions ${n}x${n}, got ${J.rows}x${J.cols}.`);
+            }
         }
         else {
             J = jacobianForward(countedF, x, { fx, sclx, epsf: options.epsf });
         }
         return { J, finite: J.allFinite() };
     };
-    let xc = x0.copy();
+    let xc = x0v;
     let fc = countedF(xc);
     if (fc.size !== n) {
-        throw new RangeError(`quasiNewton: f(x0) must have dimension ${n}, got ${fc.size}`);
+        throw new RangeError(`quasiNewton: f(x0) must have dimension ${n}, got ${fc.size}.`);
     }
     if (!fc.allFinite()) {
         return failure('f(x0) contains non-finite values.', 0, xc, fc, null);
@@ -198,7 +225,7 @@ export function quasiNewton(f, x0, options = {}) {
     const J0 = options.J0?.copy();
     if (J0) {
         if (J0.rows !== n || J0.cols !== n) {
-            throw new RangeError(`quasiNewton: J0 must have dimensions ${n}x${n}, got ${J0.rows}x${J0.cols}`);
+            throw new RangeError(`quasiNewton: J0 must have dimensions ${n}x${n}, got ${J0.rows}x${J0.cols}.`);
         }
         if (!J0.allFinite()) {
             return nonFiniteJacobianX0(J0);
@@ -208,10 +235,7 @@ export function quasiNewton(f, x0, options = {}) {
     // provided) or to check it against a finite-difference approximation.
     let Jjac;
     if (options.jac && (!J0 || jacCheck)) {
-        const { J, finite } = evaluateJacobian(xc, fc);
-        if (J.rows !== n || J.cols !== n) {
-            throw new RangeError(`quasiNewton: jac(x0) must have dimensions ${n}x${n}, got ${J.rows}x${J.cols}`);
-        }
+        const { J, finite } = evaluateJacobian(xc, fc, 'x0');
         if (!finite) {
             return nonFiniteJacobianX0(J);
         }
@@ -222,7 +246,7 @@ export function quasiNewton(f, x0, options = {}) {
         const Jfd = jacobianForward(countedF, xc, { fx: fc, sclx: sclx, epsf: options.epsf });
         const epsfEff = options.epsf !== undefined ? Math.max(options.epsf, EPS) : EPS;
         const tol = 1e2 * Math.sqrt(epsfEff);
-        if (!Jjac.allClose(Jfd, tol, tol)) {
+        if (!Jjac.allClose(Jfd, { atol: tol, rtol: tol })) {
             return failure('User-provided Jacobian `jac` does not match finite-difference approximation.', 0, xc, fc, Jjac);
         }
     }
@@ -235,14 +259,14 @@ export function quasiNewton(f, x0, options = {}) {
         Jc = Jjac;
     }
     else {
-        const { J, finite } = evaluateJacobian(xc, fc);
+        const { J, finite } = evaluateJacobian(xc, fc, 'x0');
         if (!finite) {
             return nonFiniteJacobianX0(J);
         }
         Jc = J;
     }
     // Set f scaling factors (default: inverse of the per-equation max |J_ij|).
-    const sclf = options.sclf ??
+    const sclf = sclfUser ??
         Jc.abs()
             .max(1)
             .map((v) => 1 / (v === 0 ? 1 : v));
@@ -251,8 +275,8 @@ export function quasiNewton(f, x0, options = {}) {
         return {
             method,
             success: true,
-            message: '||sclf*f(x0)||∞ ≤ 1e-2*tolf',
-            evaluationsFunction: nFev,
+            message: 'Scaled residual ||sclf*f(x0)||∞ of the initial guess is at most 1e-2*`tolf`.',
+            evaluations: nFev,
             evaluationsJacobian: nJev,
             iterations: 0,
             x: xc,
@@ -261,7 +285,7 @@ export function quasiNewton(f, x0, options = {}) {
         };
     }
     // Set maximum step length for global methods.
-    const maxLen = Math.max(0, maxLenFactor) * Math.max(sclx.mult(x0).norm(), sclx.norm());
+    const maxLen = maxLenFactor * Math.max(sclx.mult(x0v).norm(), sclx.norm());
     // Objective function for global methods: 1/2*||sclf*f(x)||².
     const fN = (x) => {
         const fx = countedF(x);
@@ -280,13 +304,13 @@ export function quasiNewton(f, x0, options = {}) {
     let success = false;
     let xp;
     let fp;
-    let broke = false;
+    let terminated = false;
     for (nIter = 1; nIter <= maxIter; nIter++) {
         // QR decomposition of the scaled Jacobian.
         if (!broydenUpdate || restart) {
             const scaledJ = Jc.copy();
             for (let i = 0; i < sclf.size; i++)
-                scaledJ.scaleRow(i, sclf.get(i));
+                scaledJ.scaleRowSelf(i, sclf.get(i));
             ({ Q, R } = scaledJ.qr());
         }
         // Condition number of R (column-scaled by sclx).
@@ -310,7 +334,7 @@ export function quasiNewton(f, x0, options = {}) {
             }
             gc = R.transpose().mulVec(Q.transpose().mulVec(sclf_fc));
             const L = H.cholesky();
-            p = L.choleskySolve(gc).mult(-1);
+            p = L.solveCholesky(gc).mult(-1);
             Rstep = L.transpose();
         }
         // Current value of the global-method objective, 1/2*||sclf*f(xc)||².
@@ -364,7 +388,7 @@ export function quasiNewton(f, x0, options = {}) {
         }
         // If the global-method step failed, restart once with a fresh Jacobian.
         if (broydenUpdate && !step.success && !restart) {
-            const { J, finite } = evaluateJacobian(xc, fc);
+            const { J, finite } = evaluateJacobian(xc, fc, 'x');
             Jc = J;
             if (!finite) {
                 return failure('Jacobian at the current iterate contains non-finite values.', nIter, xc, fc, Jc);
@@ -372,9 +396,16 @@ export function quasiNewton(f, x0, options = {}) {
             restart = true;
             continue;
         }
+        // User callback, called before the built-in checks so that it takes precedence.
+        const cb = options.callback?.(nIter, xp, fp);
         // Check termination and convergence conditions.
         let stop;
-        if (nonFiniteStep) {
+        if (cb?.stop) {
+            message = 'Terminated by user callback.';
+            success = cb.success;
+            stop = true;
+        }
+        else if (nonFiniteStep) {
             message =
                 'f returned non-finite values at the proposed step. Consider using a global method (`globalMethod`).';
             stop = true;
@@ -387,16 +418,13 @@ export function quasiNewton(f, x0, options = {}) {
             stop = true;
         }
         else if (sclf.mult(fp).normInf() <= tolf) {
-            message = '||sclf*f(x)||∞ ≤ tolf';
+            message = 'Scaled residual ||sclf*f(x)||∞ is at most `tolf`.';
             success = true;
             stop = true;
         }
-        else if (xp
-            .sub(xc)
-            .div(xp.abs().map((val, idx) => Math.max(val, 1 / sclx.get(idx))))
-            .normInf() <= tolx) {
+        else if (relativeStepLength(xp.sub(xc), xp, sclx) <= tolx) {
             message =
-                '||Δx/max(x, 1/sclx)||∞ ≤ tolx: `x` may be an approximate root, but it is also ' +
+                'Scaled step size ||Δx/max(x, 1/sclx)||∞ is at most `tolx`. `x` may be an approximate root, but it is also ' +
                     'possible that the algorithm is making slow progress and is not near a root, or ' +
                     'that `tolx` is too large.';
             success = true;
@@ -414,7 +442,7 @@ export function quasiNewton(f, x0, options = {}) {
         if (stop) {
             xc = xp;
             fc = fp;
-            broke = true;
+            terminated = true;
             break;
         }
         // Update Jacobian.
@@ -422,7 +450,7 @@ export function quasiNewton(f, x0, options = {}) {
             ({ Q, R } = updateBroyden(xc, xp, fc, fp, Q, R, sclx, sclf));
         }
         else {
-            const { J, finite } = evaluateJacobian(xp, fp);
+            const { J, finite } = evaluateJacobian(xp, fp, 'x');
             Jc = J;
             if (!finite) {
                 return failure('Jacobian at the current iterate contains non-finite values.', nIter, xp, fp, Jc);
@@ -433,7 +461,7 @@ export function quasiNewton(f, x0, options = {}) {
         fc = fp;
         restart = false;
     }
-    if (!broke) {
+    if (!terminated) {
         message = `Maximum number of iterations (${maxIter}) reached.`;
     }
     if (broydenUpdate) {
@@ -445,7 +473,7 @@ export function quasiNewton(f, x0, options = {}) {
         method,
         success,
         message,
-        evaluationsFunction: nFev,
+        evaluations: nFev,
         evaluationsJacobian: nJev,
         iterations: Math.min(nIter, maxIter),
         x: xc,
@@ -501,4 +529,3 @@ function divideColumnsBy(M, v) {
 function titleCase(s) {
     return s.replace(/(^|[\s-])([a-z])/g, (_m, sep, ch) => sep + ch.toUpperCase());
 }
-//# sourceMappingURL=newton.js.map

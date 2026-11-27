@@ -15,12 +15,11 @@
  *
  * @example
  * ```ts
- * import { Vector } from 'numerics-js/linalg';
  * import { rungeKuttaAdaptive, wrapAllocatingDerivative } from 'numerics-js/ode';
  *
  * // Exponential decay: dy/dt = -y
  * const f = wrapAllocatingDerivative((t, y) => y.copy().multSelf(-1));
- * const result = rungeKuttaAdaptive('rk45', f, 0, 1, new Vector([1]));
+ * const result = rungeKuttaAdaptive('rk45', f, 0, 1, [1]);
  * console.log(result);
  * ```
  *
@@ -45,4 +44,3 @@
 export function wrapAllocatingDerivative(f) {
     return (t, y, dydt) => dydt.set(f(t, y).data);
 }
-//# sourceMappingURL=adapters.js.map
