@@ -1,4 +1,4 @@
-import { Vector } from './numeric-js/linalg.js';
+import { Vector } from './numerics-js/linalg.js';
 import { renderMath } from './katex-render.js';
 
 const canvas = document.getElementById('traffic-flow-discrete');

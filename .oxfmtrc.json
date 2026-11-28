@@ -7,5 +7,5 @@
     "printWidth": 100,
     "endOfLine": "lf",
     "sortPackageJson": false,
-    "ignorePatterns": ["static/js/numeric-js/**"]
+    "ignorePatterns": ["static/js/numerics-js/**"]
 }

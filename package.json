@@ -3,7 +3,7 @@
     "private": true,
     "type": "module",
     "scripts": {
-        "build:numeric-js": "node scripts/build-numeric-js.mjs",
+        "build:numerics-js": "node scripts/build-numerics-js.mjs",
         "lint": "oxlint scripts static/js --deny-warnings",
         "format": "oxfmt scripts static/js package.json",
         "format:check": "oxfmt --check scripts static/js package.json"

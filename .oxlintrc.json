@@ -4,7 +4,7 @@
     "categories": {
         "correctness": "error"
     },
-    "ignorePatterns": ["static/js/numeric-js/**"],
+    "ignorePatterns": ["static/js/numerics-js/**"],
     "env": {
         "builtin": true,
         "browser": true,

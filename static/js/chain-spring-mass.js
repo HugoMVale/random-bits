@@ -14,8 +14,8 @@
  * drag individual masses to set new initial displacements.
  */
 
-import { createVelocityVerlet } from './numeric-js/ode/verlet.js';
-import { Vector } from './numeric-js/linalg.js';
+import { createVelocityVerlet } from './numerics-js/ode/verlet.js';
+import { Vector } from './numerics-js/linalg.js';
 import { renderMath } from './katex-render.js';
 
 const canvas = document.getElementById('chain-spring-mass');

@@ -17,7 +17,7 @@
  * sliders and recompute the mode frequencies and shapes accordingly.
  */
 
-import { besselJ, besselJZero } from './numeric-js/special.js';
+import { besselJ, besselJZero } from './numerics-js/special.js';
 import { renderMath } from './katex-render.js';
 import { fillCircle } from './canvas-utils.js';
 

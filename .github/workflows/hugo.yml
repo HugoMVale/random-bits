@@ -46,8 +46,8 @@ jobs:
       - name: Check formatting
         run: npm run format:check
 
-      - name: Sync numeric-js
-        run: npm run build:numeric-js
+      - name: Sync numerics-js
+        run: npm run build:numerics-js
 
       - name: Install Hugo CLI
         run: |
